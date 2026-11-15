@@ -3,7 +3,7 @@ import Foundation
 import Network
 import Observation
 
-/// 局域网中通过 Bonjour 广播的媒体服务器
+/// 局域网里发现的媒体服务器。飞牛影视和 Plex 来自 Bonjour，Jellyfin 和 Emby 来自 7359 端口的 UDP 广播。
 struct DiscoveredServer: Identifiable, Hashable {
     let id: String
     var name: String
