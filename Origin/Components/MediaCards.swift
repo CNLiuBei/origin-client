@@ -600,7 +600,7 @@ struct ItemContextMenu: View {
             if item.isResumable {
                 Button("从头播放", systemImage: "arrow.counterclockwise") { app.player.play(item, resume: false) }
             }
-            if app.downloads.record(for: item.id) == nil {
+            if app.downloads.record(matching: item) == nil {
                 Button("下载", systemImage: "arrow.down.circle") {
                     Task { await download(item) }
                 }

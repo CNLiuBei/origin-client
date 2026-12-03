@@ -6,7 +6,7 @@
 sign_resolve() {
     local project_team project_bundle
     project_team=$(awk '/DEVELOPMENT_TEAM:/{print $2; exit}' project.yml)
-    project_bundle=$(awk '/PRODUCT_BUNDLE_IDENTIFIER:/ && $2 !~ /UITests/ {print $2; exit}' project.yml)
+    project_bundle=$(awk '/PRODUCT_BUNDLE_IDENTIFIER:/ && $2 !~ /Tests/ {print $2; exit}' project.yml)
     SIGN_TEAM=""
     SIGN_BUNDLE=""
 

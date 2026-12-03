@@ -4,6 +4,7 @@ struct LibrariesView: View {
     @Environment(AppModel.self) private var app
     @State private var libraries: [MediaLibrary] = []
     @State private var errorText: String?
+    @State private var failedServers: [String] = []
     @State private var isLoading = true
     @State private var loadedRevision: Int?
 
@@ -13,13 +14,13 @@ struct LibrariesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(libraries) { library in
+                    ForEach(libraries, id: \.listID) { library in
                         NavigationLink(value: Route.library(library)) {
                             LibraryCard(library: library)
                         }
                         .buttonStyle(.plain)
                     }
-                    if app.client?.supportsFavorites == true {
+                    if app.homeAccounts.contains(where: { $0.kind != .fnos }) {
                         NavigationLink(value: Route.favorites) {
                             LibraryCard(library: MediaLibrary(id: "favorites", name: "收藏", kind: .collections, imageURL: nil), symbol: "heart.fill")
                         }
@@ -35,7 +36,10 @@ struct LibrariesView: View {
             if isLoading, libraries.isEmpty {
                 ProgressView()
             } else if let errorText, libraries.isEmpty {
-                ContentUnavailableView("无法加载媒体库", systemImage: "exclamationmark.triangle", description: Text(errorText))
+                ServerUnreachableView(detail: errorText, serverNames: failedServers) {
+                    Task { await load() }
+                }
+                .background(.background)
             }
         }
         .navigationTitle("媒体库")
@@ -44,6 +48,9 @@ struct LibrariesView: View {
             ToolbarItem(placement: .primaryAction) { ServerMenu() }
         }
         .refreshable { await load() }
+        .reloadWhenConnectionReturns(failed: errorText != nil && libraries.isEmpty) {
+            await load()
+        }
         .task(id: app.contentRevision) {
             guard loadedRevision != app.contentRevision else { return }
             loadedRevision = app.contentRevision
@@ -55,14 +62,17 @@ struct LibrariesView: View {
         guard !app.homeAccounts.isEmpty else {
             libraries = []
             errorText = nil
+            failedServers = []
             isLoading = false
             return
         }
+        if errorText != nil { ServerRoute.shared.invalidateAll() }
         isLoading = true
         defer { isLoading = false }
         let result = await app.collectLibraries()
         libraries = result.libraries
         errorText = result.libraries.isEmpty ? result.failure : nil
+        failedServers = result.libraries.isEmpty ? result.failedServers : []
     }
 }
 
@@ -108,6 +118,7 @@ struct ItemsGridView: View {
     @State private var query = LibraryQuery()
     @State private var genres: [String] = []
     @State private var isLoading = false
+    @State private var reachedEnd = false
     @State private var errorText: String?
 
     private let pageSize = 60
@@ -136,10 +147,20 @@ struct ItemsGridView: View {
         }
     }
 
+    private var contextServerNames: [String] {
+        let serverID: UUID? = switch source {
+        case let .library(library): library.serverID
+        case let .children(item): item.serverID
+        case .favorites: nil
+        }
+        guard let serverID, let name = app.accounts.first(where: { $0.id == serverID })?.name else { return [] }
+        return [name]
+    }
+
     var body: some View {
         ScrollView {
             LazyVGrid(columns: gridColumns, spacing: 18) {
-                ForEach(items) { item in
+                ForEach(items, id: \.listID) { item in
                     NavigationLink(value: item) {
                         VStack(alignment: .leading, spacing: 4) {
                             itemCard(item)
@@ -149,7 +170,7 @@ struct ItemsGridView: View {
                     .buttonStyle(.plain)
                     .contextMenu { ItemContextMenu(item: item) }
                     .onAppear {
-                        if item.id == items.last?.id { Task { await loadMore() } }
+                        if item.listID == items.last?.listID { Task { await loadMore() } }
                     }
                 }
             }
@@ -164,7 +185,10 @@ struct ItemsGridView: View {
             if isLoading, items.isEmpty {
                 ProgressView()
             } else if let errorText, items.isEmpty {
-                ContentUnavailableView("加载失败", systemImage: "exclamationmark.triangle", description: Text(errorText))
+                ServerUnreachableView(detail: errorText, serverNames: contextServerNames) {
+                    Task { await reload() }
+                }
+                .background(.background)
             } else if !isLoading, items.isEmpty {
                 ContentUnavailableView("没有内容", systemImage: "film.stack", description: Text(query.filter == .all && query.genre == nil ? "这里还是空的" : "试试调整筛选条件"))
             }
@@ -179,6 +203,9 @@ struct ItemsGridView: View {
             }
         }
         .refreshable { await reload() }
+        .reloadWhenConnectionReturns(failed: errorText != nil && items.isEmpty) {
+            await reload()
+        }
         .task(id: query) { await reload() }
         .task {
             if let parentID, case .library = source {
@@ -262,34 +289,45 @@ struct ItemsGridView: View {
     private func reload() async {
         items = []
         total = 0
+        reachedEnd = false
+        if errorText != nil { ServerRoute.shared.invalidateAll() }
         await loadMore()
     }
 
     private func loadMore() async {
-        guard !isLoading, let client else { return }
+        guard !isLoading, !reachedEnd, let client else { return }
         if total > 0, items.count >= total { return }
         isLoading = true
         defer { isLoading = false }
         do {
             if source == .favorites {
                 var merged: [MediaItem] = []
+                var seen = Set<String>()
                 for account in app.homeAccounts {
                     guard let serverClient = app.client(for: account.id), serverClient.supportsFavorites else { continue }
-                    if let page = try? await serverClient.favorites() { merged.append(contentsOf: page) }
+                    if let page = try? await serverClient.favorites() {
+                        merged.append(contentsOf: page.filter { seen.insert($0.listID).inserted })
+                    }
                 }
                 items = merged
                 total = items.count
+                reachedEnd = true
                 return
             }
             guard let parentID else { return }
             let page = try await client.items(parentID: parentID, kind: kind, query: query, start: items.count, limit: pageSize)
-            let existing = Set(items.map(\.id))
-            items += page.items.filter { !existing.contains($0.id) }
-            total = page.total
-            if page.items.isEmpty { total = items.count }
+            var seen = Set(items.map(\.listID))
+            let fresh = page.items.filter { seen.insert($0.listID).inserted }
+            items += fresh
+            if page.total >= 0 { total = page.total }
+            let shortPage = page.items.isEmpty || page.items.count < pageSize || fresh.isEmpty
+            if shortPage || (total > 0 && items.count >= total) {
+                if total <= 0 { total = items.count }
+                reachedEnd = true
+            }
             errorText = nil
         } catch {
-            errorText = error.localizedDescription
+            errorText = friendlyMessage(for: error)
         }
     }
 }

@@ -13,6 +13,7 @@ struct HomeView: View {
     @State private var libraries: [MediaLibrary] = []
     @State private var isLoading = true
     @State private var errorText: String?
+    @State private var failedServers: [String] = []
     @State private var loadedRevision: Int?
     /// 每台服务器各自的结果。哪台先回来先显示，连不上的那台不会挡住别的。
     @State private var contents: [UUID: ServerContent] = [:]
@@ -21,7 +22,7 @@ struct HomeView: View {
     struct LibraryShelf: Identifiable {
         let library: MediaLibrary
         let items: [MediaItem]
-        var id: String { library.id }
+        var id: String { library.listID }
     }
 
     private struct ServerContent {
@@ -41,21 +42,21 @@ struct HomeView: View {
                 }
                 if !resume.isEmpty {
                     Shelf(title: "继续观看") {
-                        ForEach(resume) { item in
+                        ForEach(resume, id: \.listID) { item in
                             ResumeCard(item: item, serverName: serverName(for: item)).frame(width: resumeWidth)
                         }
                     }
                 }
                 if !nextUp.isEmpty {
                     Shelf(title: "下一集") {
-                        ForEach(nextUp) { item in
+                        ForEach(nextUp, id: \.listID) { item in
                             ResumeCard(item: item, serverName: serverName(for: item)).frame(width: resumeWidth)
                         }
                     }
                 }
                 if !libraries.isEmpty {
                     Shelf(title: "我的媒体") {
-                        ForEach(libraries) { library in
+                        ForEach(libraries, id: \.listID) { library in
                             NavigationLink(value: Route.library(library)) {
                                 LibraryCollageCard(library: library, posters: collagePosters(for: library))
                                     .frame(width: resumeWidth)
@@ -66,7 +67,7 @@ struct HomeView: View {
                 }
                 ForEach(latest) { shelf in
                     Shelf(title: shelf.library.displayName, destination: .library(shelf.library)) {
-                        ForEach(shelf.items) { item in
+                        ForEach(shelf.items, id: \.listID) { item in
                             NavigationLink(value: item) {
                                 if item.kind == .episode {
                                     ThumbCard(item: item).frame(width: 220)
@@ -81,7 +82,7 @@ struct HomeView: View {
                 }
                 if !favorites.isEmpty {
                     Shelf(title: "收藏", destination: .favorites) {
-                        ForEach(favorites) { item in
+                        ForEach(favorites, id: \.listID) { item in
                             NavigationLink(value: item) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     PosterCard(item: item).frame(width: 130)
@@ -108,10 +109,10 @@ struct HomeView: View {
         // 标题栏下会留出一截空白，直到收起再展开侧边栏才会重算。因此从第一帧就忽略。
         .modifier(HomeTopChrome(extendsUnderTitlebar: !featured.isEmpty))
         .background {
-            AmbientBackground(url: featured.first { $0.id == featuredSelection }.flatMap { $0.posterURL ?? $0.backdropURL })
+            AmbientBackground(url: featured.first { $0.listID == featuredSelection }.flatMap { $0.posterURL ?? $0.backdropURL })
         }
         .overlay {
-            if let account = app.activeAccount, app.isLocked(account) {
+            if app.homeAccounts.isEmpty, let account = app.activeAccount, app.isLocked(account) {
                 ContentUnavailableView {
                     Label("服务器已加密", systemImage: "lock")
                 } description: {
@@ -123,14 +124,10 @@ struct HomeView: View {
             } else if isLoading, resume.isEmpty, latest.isEmpty {
                 ProgressView()
             } else if let errorText, latest.isEmpty, resume.isEmpty {
-                ContentUnavailableView {
-                    Label("无法连接服务器", systemImage: "wifi.exclamationmark")
-                } description: {
-                    Text(errorText)
-                } actions: {
-                    Button("重试") { Task { await load() } }
-                        .buttonStyle(.glass)
+                ServerUnreachableView(detail: errorText, serverNames: failedServers) {
+                    Task { await load() }
                 }
+                .background(.background)
             }
         }
         .navigationTitle(app.activeAccount?.name ?? "首页")
@@ -142,6 +139,9 @@ struct HomeView: View {
         }
         #endif
         .refreshable { await load() }
+        .reloadWhenConnectionReturns(failed: errorText != nil && latest.isEmpty && resume.isEmpty) {
+            await load()
+        }
         .task(id: app.contentRevision) {
             // 切换标签或从下一级返回时不重复加载，内容有变化（如播放进度更新）才刷新
             guard loadedRevision != app.contentRevision else { return }
@@ -172,6 +172,7 @@ struct HomeView: View {
             return
         }
         let current = loadID
+        if errorText != nil { ServerRoute.shared.invalidateAll() }
         isLoading = true
         let order = accounts.map(\.id)
         contents = contents.filter { order.contains($0.key) }
@@ -189,7 +190,18 @@ struct HomeView: View {
         for task in tasks { await task.value }
         guard current == loadID else { return }
         isLoading = false
-        errorText = libraries.isEmpty ? order.lazy.compactMap { contents[$0]?.failure }.first : nil
+        if libraries.isEmpty {
+            let failures = order.compactMap { id -> (String, String)? in
+                guard let failure = contents[id]?.failure else { return nil }
+                let name = app.accounts.first { $0.id == id }?.name ?? ""
+                return (name, failure)
+            }
+            errorText = failures.first?.1
+            failedServers = failures.map(\.0)
+        } else {
+            errorText = nil
+            failedServers = []
+        }
     }
 
     /// 按服务器列表的顺序合并已经回来的结果
@@ -205,10 +217,13 @@ struct HomeView: View {
             featured = picks
             if !featured.isEmpty { prefetchFeatured() }
         }
-        if featuredSelection == nil || !featured.contains(where: { $0.id == featuredSelection }) {
-            featuredSelection = featured.first?.id
+        if featuredSelection == nil || !featured.contains(where: { $0.listID == featuredSelection }) {
+            featuredSelection = featured.first?.listID
         }
-        if !libraries.isEmpty { errorText = nil }
+        if !libraries.isEmpty {
+            errorText = nil
+            failedServers = []
+        }
     }
 
     private static func loadServer(client: any MediaServerClient, account: ServerAccount, prefixNames: Bool) async -> ServerContent {
@@ -226,7 +241,7 @@ struct HomeView: View {
             content.libraries = libs
             content.shelves = await loadShelves(client: client, libraries: Array(libs.prefix(8)))
         } catch {
-            content.failure = error.localizedDescription
+            content.failure = friendlyMessage(for: error)
         }
         content.resume = await resumeTask ?? []
         content.nextUp = await nextUpTask ?? []
@@ -299,7 +314,7 @@ private struct FeaturedCarousel: View {
         VStack(spacing: 12) {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 0) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.listID) { item in
                         NavigationLink(value: item) {
                             FeaturedPage(item: item, usesBackdrop: sizeClass == .regular)
                         }
@@ -333,8 +348,8 @@ private struct FeaturedCarousel: View {
                 return
             }
             guard !items.isEmpty, selection == current else { return }
-            let index = items.firstIndex { $0.id == current } ?? 0
-            withAnimation { selection = items[(index + 1) % items.count].id }
+            let index = items.firstIndex { $0.listID == current } ?? 0
+            withAnimation { selection = items[(index + 1) % items.count].listID }
         }
     }
 }
@@ -362,12 +377,12 @@ private struct FeaturedDots: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(items) { item in
-                let selected = item.id == selection
+            ForEach(items, id: \.listID) { item in
+                let selected = item.listID == selection
                 Button {
-                    withAnimation(.snappy(duration: 0.35)) { selection = item.id }
+                    withAnimation(.snappy(duration: 0.35)) { selection = item.listID }
                 } label: {
-                    indicator(selected: selected, id: item.id)
+                    indicator(selected: selected, id: item.listID)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 12)
                         .contentShape(.rect)

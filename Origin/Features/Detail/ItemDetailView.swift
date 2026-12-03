@@ -21,6 +21,10 @@ struct ItemDetailView: View {
 
     private var current: MediaItem { detail ?? item }
     private var client: (any MediaServerClient)? { app.client(for: item.serverID) }
+    private var detailServerNames: [String] {
+        guard let name = app.accounts.first(where: { $0.id == item.serverID })?.name else { return [] }
+        return [name]
+    }
     private var source: MediaSourceInfo? {
         current.mediaSources.first { $0.id == selectedSourceID } ?? current.mediaSources.first
     }
@@ -84,15 +88,9 @@ struct ItemDetailView: View {
         }
         .overlay {
             if detail == nil, let errorText {
-                ContentUnavailableView {
-                    Label("无法加载详情", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(errorText)
-                } actions: {
-                    Button("重试") { Task { await load() } }
-                        .buttonStyle(.glass)
+                ServerUnreachableView(detail: errorText, serverNames: detailServerNames) {
+                    Task { await load() }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.background)
             }
         }
@@ -100,6 +98,9 @@ struct ItemDetailView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(actionError ?? "")
+        }
+        .reloadWhenConnectionReturns(failed: detail == nil && errorText != nil) {
+            await load()
         }
         .task(id: app.contentRevision) {
             // 切换标签或从下一级返回时不重复加载，内容有变化（如播放进度更新）才刷新
@@ -309,7 +310,7 @@ struct ItemDetailView: View {
 
     @ViewBuilder
     private var downloadButton: some View {
-        let record = app.downloads.record(for: current.id)
+        let record = app.downloads.record(matching: current)
         Button {
             if let record {
                 switch record.state {
@@ -527,6 +528,7 @@ struct ItemDetailView: View {
 
     private func load() async {
         guard let client else { return }
+        if detail == nil, errorText != nil { ServerRoute.shared.invalidateAll() }
         do {
             let full = try await client.item(id: item.id)
             detail = full
@@ -543,7 +545,7 @@ struct ItemDetailView: View {
             }
         } catch {
             if detail == nil {
-                errorText = error.localizedDescription
+                errorText = friendlyMessage(for: error)
             } else {
                 actionError = error.localizedDescription
             }
@@ -918,9 +920,6 @@ struct MediaInfoSection: View {
             if !summary.isEmpty {
                 Text(summary).font(.caption.weight(.semibold))
             }
-            Text(PlaybackCompatibility.canPlayNatively(source) ? "系统播放器可直接播放" : "使用 FFmpeg 解码播放")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)

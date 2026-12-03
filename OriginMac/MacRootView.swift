@@ -140,7 +140,7 @@ private struct MacSidebarSplitView: View {
 
     private var serverPicker: some View {
         @Bindable var app = app
-        return HStack {
+        return HStack(spacing: 8) {
             Picker("服务器", selection: $app.activeAccountID) {
                 ForEach(app.accounts) { account in
                     Label {
@@ -151,13 +151,20 @@ private struct MacSidebarSplitView: View {
                     .tag(Optional(account.id))
                 }
             }
+            .pickerStyle(.menu)
             .labelsHidden()
+            .buttonStyle(.glass)
+            .frame(maxWidth: .infinity)
+            .help("切换服务器")
             SettingsLink {
                 Image(systemName: "gearshape")
             }
-            .buttonStyle(.borderless)
-            .help("设置与服务器管理")
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .help("设置")
         }
-        .padding(12)
+        .controlSize(.large)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
     }
 }

@@ -1,4 +1,4 @@
-import AVKit
+import OriginCore
 import Observation
 #if os(iOS)
 import UIKit
@@ -6,21 +6,15 @@ import UIKit
 import AppKit
 #endif
 
-/// 负责选择播放引擎并呈现播放器：iOS 上全屏弹出，macOS 上在独立的播放窗口中显示
+/// 准备播放并呈现播放器：iOS 上全屏弹出，macOS 上在独立的播放窗口中显示
 @Observable
 final class PlayerPresenter {
     @ObservationIgnored unowned let app: AppModel
-    @ObservationIgnored private var native: NativePlayerController?
     #if os(iOS)
     @ObservationIgnored private weak var ffmpegHost: UIViewController?
     #else
-    enum ActivePlayer {
-        case native(NativePlayerController)
-        case ffmpeg(FFmpegPlayerModel)
-    }
-
     /// 播放窗口当前显示的播放器
-    private(set) var active: ActivePlayer?
+    private(set) var active: FFmpegPlayerModel?
     /// 由主窗口注入的打开、关闭播放窗口操作
     @ObservationIgnored var windowActions: (open: () -> Void, dismiss: () -> Void)?
     #endif
@@ -38,7 +32,6 @@ final class PlayerPresenter {
     ///   - resume: nil 表示按设置决定是否续播
     ///   - startAt: 从指定位置开始，优先于续播设置
     func play(_ item: MediaItem, resume: Bool? = nil, sourceID: String? = nil, startAt: TimeInterval? = nil) {
-        guard !isPreparing else { return }
         lastRequest = (item, resume, sourceID, startAt)
         playGeneration += 1
         let generation = playGeneration
@@ -86,7 +79,7 @@ final class PlayerPresenter {
         #if os(macOS)
         NSApp.activate()
         #endif
-        if let download = app.downloads.completedRecord(for: playback.itemID) {
+        if let download = app.downloads.completedRecord(for: playback.itemID, serverID: playback.serverID) {
             play(download.item, sourceID: playback.sourceID, startAt: playback.position)
             return
         }
@@ -105,34 +98,24 @@ final class PlayerPresenter {
     }
 
     func makeSession(for item: MediaItem, resume: Bool?, sourceID: String? = nil, startAt: TimeInterval? = nil) async throws -> PlaybackSession {
-        let settings = app.settings
         let client = app.client(for: item.serverID)
         let playSessionID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
-        if let download = app.downloads.completedRecord(for: item.id), let localURL = app.downloads.localURL(for: download) {
+        if let download = app.downloads.completedRecord(for: item.id, serverID: item.serverID), let localURL = app.downloads.localURL(for: download) {
             let saved = download.item
-            let source = saved.mediaSources.first
-            let native = source.map(PlaybackCompatibility.canPlayNatively) ?? false
-            let engine: PlaybackEngineKind = settings.engine == .ffmpeg || !native ? .ffmpeg : .native
             let start = startAt ?? startTime(for: saved, resume: resume)
-            let session = PlaybackSession(item: saved, source: source, url: localURL, headers: [:], engine: engine,
+            let session = PlaybackSession(item: saved, source: saved.mediaSources.first, url: localURL, headers: [:],
                                           externalSubtitles: [], startTime: start, isTranscoding: false, isOffline: true,
                                           playSessionID: playSessionID, client: client)
             let itemID = saved.id
+            let serverID = saved.serverID
             session.onLocalProgress = { [weak app] position, duration in
-                app?.downloads.notePlayback(id: itemID, position: position, duration: duration)
+                app?.downloads.notePlayback(itemID: itemID, serverID: serverID, position: position, duration: duration)
             }
             return session
         }
 
         guard let client else { throw APIError.message("找不到该内容所属的服务器") }
-        let route = await ServerRoute.shared.resolve(
-            client.account.connectionURL,
-            timeout: client.account.advanced.timeout,
-            allowsInsecureTLS: client.account.advanced.allowsInsecureTLS,
-            alternates: client.account.backupLines.map(\.url)
-        )
-        MediaRequestAuth.register(route, headers: client.streamHeaders)
         var full = item
         if full.mediaSources.isEmpty {
             full = try await client.item(id: item.id)
@@ -140,99 +123,58 @@ final class PlayerPresenter {
         guard let source = full.mediaSources.first(where: { $0.id == sourceID }) ?? full.mediaSources.first else {
             throw APIError.message("没有可播放的媒体文件")
         }
-        guard let directURL = source.directURL else {
+        // FFmpeg 也解不了的才请服务器转成 HLS，规则在核心里
+        let hls = client.supportsHLS && needsTranscoding(source: source.core)
+            ? client.hlsURL(for: full, source: source, playSessionID: playSessionID) : nil
+        guard let target = hls ?? source.directURL else {
             let isDisc = source.path?.lowercased().hasSuffix(".iso") ?? false
             throw APIError.message(isDisc ? "该影片是 ISO 原盘，服务器不提供它的播放流" : "没有可播放的媒体文件")
         }
-
-        let subtitles = source.externalSubtitles.map {
-            ExternalSubtitle(id: $0.id, name: $0.displayName, language: $0.language, url: ServerEndpoint.redirect($0.deliveryURL!, through: route),
-                             isDefault: $0.isDefault, isForced: $0.isForced)
+        var url = await client.redirect(target)
+        // 蓝光镜像由 FFmpeg 的 bluray 协议直接读，只播正片
+        if hls == nil, isBlurayImage(source: source.core), let disc = URL(string: "bluray:" + url.absoluteString) {
+            url = disc
         }
-        let compatible = PlaybackCompatibility.canPlayNatively(source)
-        let nativeFriendly = compatible && subtitles.isEmpty && !PlaybackCompatibility.hasUnsupportedSubtitles(source)
-
-        var engine = PlaybackEngineKind.ffmpeg
-        var url = ServerEndpoint.redirect(directURL, through: route)
-        var transcoding = false
-        switch settings.engine {
-        case .ffmpeg:
-            break
-        case .auto:
-            if nativeFriendly { engine = .native }
-        case .systemOnly:
-            if nativeFriendly {
-                engine = .native
-            } else if client.supportsHLS, let hls = client.hlsURL(for: full, source: source, playSessionID: playSessionID) {
-                engine = .native
-                url = ServerEndpoint.redirect(hls, through: route)
-                transcoding = true
-            }
+        var subtitles: [ExternalSubtitle] = []
+        for stream in source.externalSubtitles {
+            guard let delivery = stream.deliveryURL else { continue }
+            subtitles.append(ExternalSubtitle(id: stream.id, name: stream.displayName, language: stream.language,
+                                              url: await client.redirect(delivery), isDefault: stream.isDefault, isForced: stream.isForced))
         }
 
-        return PlaybackSession(item: full, source: source, url: url, headers: client.streamHeaders, engine: engine,
-                               externalSubtitles: engine == .ffmpeg ? subtitles : [], startTime: startAt ?? startTime(for: full, resume: resume),
-                               isTranscoding: transcoding, isOffline: false, playSessionID: playSessionID, client: client)
+        return PlaybackSession(item: full, source: source, url: url, headers: client.streamHeaders,
+                               externalSubtitles: subtitles, startTime: startAt ?? startTime(for: full, resume: resume),
+                               isTranscoding: hls != nil, isOffline: false, playSessionID: playSessionID, client: client)
     }
 
     private func startTime(for item: MediaItem, resume: Bool?) -> TimeInterval {
-        let shouldResume = resume ?? app.settings.autoResume
-        return shouldResume && item.isResumable ? item.userState.playbackPosition : 0
+        startPosition(position: item.userState.playbackPosition, runtime: item.runtime, resume: resume, autoResume: app.settings.autoResume)
     }
 
     #if os(iOS)
     func present(_ session: PlaybackSession) {
-        stopCurrent()
-        guard let top = UIApplication.shared.topViewController else { return }
-        switch session.engine {
-        case .native:
-            let controller = NativePlayerController(session: session, presenter: self, settings: app.settings)
-            native = controller
-            top.present(controller.viewController, animated: true)
-        case .ffmpeg:
-            let host = FFmpegHostingController(session: session, presenter: self, settings: app.settings)
-            ffmpegHost = host
-            top.present(host, animated: true)
-        }
-    }
-
-    private func stopCurrent() {
-        if let native {
-            native.finish()
-            if native.viewController.presentingViewController != nil {
-                native.viewController.dismiss(animated: false)
-            }
-        }
-        native = nil
         ffmpegHost?.dismiss(animated: false)
+        guard let top = UIApplication.shared.topViewController else { return }
+        let host = FFmpegHostingController(session: session, presenter: self, settings: app.settings)
+        ffmpegHost = host
+        top.present(host, animated: true)
     }
     #else
     func present(_ session: PlaybackSession) {
         stopCurrent()
-        switch session.engine {
-        case .native:
-            let controller = NativePlayerController(session: session, presenter: self, settings: app.settings)
-            native = controller
-            active = .native(controller)
-        case .ffmpeg:
-            let model = FFmpegPlayerModel(session: session, presenter: self, settings: app.settings)
-            model.dismissAction = { [weak self] done in
-                self?.dismissPlayerWindow()
-                done()
-            }
-            active = .ffmpeg(model)
+        let model = FFmpegPlayerModel(session: session, presenter: self, settings: app.settings)
+        model.dismissAction = { [weak self] done in
+            self?.dismissPlayerWindow()
+            done()
         }
+        active = model
         windowActions?.open()
     }
 
     /// 切换到下一个播放器前停止当前播放，但保留播放窗口
     private func stopCurrent() {
-        native?.finish()
-        native = nil
-        if case let .ffmpeg(model) = active {
-            model.dismissAction = nil
-            model.close()
-        }
+        active?.dismissAction = nil
+        active?.close()
         active = nil
     }
 
@@ -246,11 +188,6 @@ final class PlayerPresenter {
     }
     #endif
 
-    func nativeDidFinish(_ controller: NativePlayerController) {
-        if native === controller { native = nil }
-        playbackEnded()
-    }
-
     func playbackEnded() {
         app.contentChanged()
     }
@@ -261,6 +198,21 @@ final class PlayerPresenter {
 }
 
 #if os(iOS)
+extension UIApplication {
+    var activeWindowScene: UIWindowScene? {
+        let scenes = connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+
+    var topViewController: UIViewController? {
+        var controller = activeWindowScene?.keyWindow?.rootViewController
+        while let presented = controller?.presentedViewController, !presented.isBeingDismissed {
+            controller = presented
+        }
+        return controller
+    }
+}
+
 /// iPhone 上只有播放器能横屏，其余界面固定竖屏，播放器关闭后系统会自动转回竖屏；iPad 不限制
 enum OrientationPolicy {
     static func mask(for window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -271,7 +223,7 @@ enum OrientationPolicy {
     private static func isPlayerPresented(in window: UIWindow?) -> Bool {
         var controller = window?.rootViewController?.presentedViewController
         while let current = controller {
-            if (current is FFmpegHostingController || current is NativePlayerHostController), !current.isBeingDismissed {
+            if current is FFmpegHostingController, !current.isBeingDismissed {
                 return true
             }
             controller = current.presentedViewController

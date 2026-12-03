@@ -13,7 +13,7 @@ nonisolated enum ServerStatus: Equatable, Sendable {
 
 enum ServerHealth {
     static func client(for account: ServerAccount) -> any MediaServerClient {
-        account.kind == .plex ? PlexClient(account: account) : JellyfinClient(account: account)
+        CoreServerClient(account: account)
     }
 
     /// Jellyfin / Emby / 飞牛影视先用公开接口测在线和延迟，再用媒体库接口验证令牌；Plex 直接取媒体库
@@ -77,50 +77,6 @@ enum ServerHealth {
             }
         }
         return (lastOffline, account.activeLineID)
-    }
-}
-
-private struct ServerStatusLabel: View {
-    let status: ServerStatus?
-
-    var body: some View {
-        switch status {
-        case nil, .checking:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("检测中…")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        case let .online(latency, _):
-            labeled("在线 · \(latency) ms", systemImage: "circle.fill", tint: .green)
-        case .expired:
-            labeled("登录已失效", systemImage: "exclamationmark.circle.fill", tint: .orange)
-        case .offline:
-            labeled("无法连接", systemImage: "xmark.circle.fill", tint: .red)
-        }
-    }
-
-    private func labeled(_ title: String, systemImage: String, tint: Color) -> some View {
-        Label {
-            Text(title)
-        } icon: {
-            Image(systemName: systemImage)
-        }
-        .font(.caption)
-        .labelStyle(StatusLabelStyle(tint: tint))
-    }
-}
-
-/// 只给状态符号上色，文字保持次要色，避免整行都变成绿字或红字
-private struct StatusLabelStyle: LabelStyle {
-    var tint: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 5) {
-            configuration.icon.imageScale(.small).foregroundStyle(tint)
-            configuration.title.foregroundStyle(.secondary)
-        }
     }
 }
 

@@ -39,6 +39,11 @@ final class ControlServer {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: .main)
+        // 慢速或不完整的本机请求不能一直占用连接。
+        Task {
+            try? await Task.sleep(for: .seconds(15))
+            connection.cancel()
+        }
         receive(connection, buffer: Data())
     }
 
@@ -47,88 +52,25 @@ final class ControlServer {
             MainActor.assumeIsolated {
                 var buffer = buffer
                 if let data { buffer.append(data) }
-                if let request = ControlRequest(buffer) {
-                    Task {
-                        let response = await self?.handler?.handle(request) ?? .error("服务未就绪", status: 503)
-                        connection.send(content: response.encoded, completion: .contentProcessed { _ in connection.cancel() })
+                do {
+                    if let request = try ControlRequest(buffer) {
+                        Task {
+                            let response = await self?.handler?.handle(request) ?? .error("服务未就绪", status: 503)
+                            connection.send(content: response.encoded, completion: .contentProcessed { _ in connection.cancel() })
+                        }
+                    } else if isComplete || error != nil {
+                        connection.cancel()
+                    } else {
+                        self?.receive(connection, buffer: buffer)
                     }
-                } else if isComplete || error != nil {
-                    connection.cancel()
-                } else {
-                    self?.receive(connection, buffer: buffer)
+                } catch {
+                    let status = (error as? ControlRequestError) == .forbidden ? 403 : 400
+                    connection.send(content: ControlResponse.error("无效或不允许的请求", status: status).encoded,
+                                    completion: .contentProcessed { _ in connection.cancel() })
                 }
             }
         }
     }
 }
 
-// MARK: - HTTP
-
-struct ControlRequest {
-    let method: String
-    let path: String
-    let query: [String: String]
-    let body: [String: Any]
-
-    /// 请求不完整时返回 nil，继续接收
-    init?(_ data: Data) {
-        guard let headerEnd = data.range(of: Data("\r\n\r\n".utf8)),
-              let header = String(data: data[..<headerEnd.lowerBound], encoding: .utf8) else { return nil }
-        let lines = header.components(separatedBy: "\r\n")
-        let parts = lines.first?.split(separator: " ") ?? []
-        guard parts.count >= 2 else { return nil }
-        let length = lines.dropFirst()
-            .first { $0.lowercased().hasPrefix("content-length:") }
-            .flatMap { Int($0.split(separator: ":")[1].trimmingCharacters(in: .whitespaces)) } ?? 0
-        let bodyData = data[headerEnd.upperBound...]
-        guard bodyData.count >= length else { return nil }
-
-        method = String(parts[0]).uppercased()
-        let components = URLComponents(string: String(parts[1]))
-        path = components?.path ?? "/"
-        var query: [String: String] = [:]
-        for item in components?.queryItems ?? [] { query[item.name] = item.value ?? "" }
-        self.query = query
-        body = (try? JSONSerialization.jsonObject(with: Data(bodyData.prefix(length)))) as? [String: Any] ?? [:]
-    }
-
-    /// 参数可以放在查询串或 JSON 请求体中
-    func string(_ key: String) -> String? {
-        if let value = query[key] { return value }
-        switch body[key] {
-        case let value as String: return value
-        case let value as NSNumber: return value.stringValue
-        default: return nil
-        }
-    }
-
-    func double(_ key: String) -> Double? { string(key).flatMap(Double.init) }
-}
-
-struct ControlResponse {
-    var status = 200
-    var contentType = "application/json; charset=utf-8"
-    var body = Data()
-
-    static func json(_ object: Any, status: Int = 200) -> ControlResponse {
-        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])) ?? Data()
-        return ControlResponse(status: status, body: data)
-    }
-
-    static func text(_ text: String, status: Int = 200) -> ControlResponse {
-        ControlResponse(status: status, contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
-    }
-
-    static func error(_ message: String, status: Int = 400) -> ControlResponse {
-        .json(["ok": false, "error": message], status: status)
-    }
-
-    static let ok = ControlResponse.json(["ok": true])
-
-    var encoded: Data {
-        var head = "HTTP/1.1 \(status) \(status < 400 ? "OK" : "Error")\r\n"
-        head += "Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        return Data(head.utf8) + body
-    }
-}
 #endif

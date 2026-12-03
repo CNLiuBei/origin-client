@@ -12,11 +12,13 @@ cd "$(dirname "$0")/.."
 source scripts/signing.sh
 sign_resolve
 
-if [[ ! -d Origin.xcodeproj ]]; then
-    if [[ ! -d Vendor/KSPlayer ]]; then
-        echo "还没有 Xcode 工程。先运行 scripts/bootstrap.sh" >&2
-        exit 1
-    fi
+if [[ ! -d Vendor/KSPlayer ]]; then
+    echo "还没有拉取依赖。先运行 scripts/bootstrap.sh" >&2
+    exit 1
+fi
+scripts/build-core.sh
+scripts/build-ffmpeg.sh
+if [[ ! -d Origin.xcodeproj || project.yml -nt Origin.xcodeproj/project.pbxproj ]]; then
     xcodegen generate
 fi
 

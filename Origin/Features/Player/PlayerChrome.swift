@@ -15,7 +15,7 @@ struct PlayerChapterMark: Identifiable, Hashable, Sendable {
     let start: TimeInterval
 }
 
-/// 播放控件需要的状态和操作。FFmpeg 与系统播放器都实现它，界面只写一份。
+/// 播放控件需要的状态和操作
 protocol PlayerSurface: AnyObject, Observable {
     var session: PlaybackSession { get }
     var settings: AppSettings { get }
@@ -36,9 +36,7 @@ protocol PlayerSurface: AnyObject, Observable {
     var subtitleChoices: [PlayerChoice] { get }
     var subtitleSelection: String { get }
     var chapterMarks: [PlayerChapterMark] { get }
-    var supportsSubtitleDelay: Bool { get }
     var subtitleDelay: Double { get }
-    var engineName: String { get }
     var volume: Float { get }
     /// 可以接着播放的同组设备
     var handoffTargets: [LANPeer] { get }
@@ -672,11 +670,9 @@ private struct PlaybackInfoSheet<Model: PlayerSurface>: View {
     var body: some View {
         NavigationStack {
             Form {
-                if model.supportsSubtitleDelay {
-                    Section("字幕") {
-                        Stepper(value: Binding(get: { model.subtitleDelay }, set: { model.setSubtitleDelay($0) }), in: -30 ... 30, step: 0.5) {
-                            LabeledContent("字幕偏移", value: String(format: "%+.1f 秒", model.subtitleDelay))
-                        }
+                Section("字幕") {
+                    Stepper(value: Binding(get: { model.subtitleDelay }, set: { model.setSubtitleDelay($0) }), in: -30 ... 30, step: 0.5) {
+                        LabeledContent("字幕偏移", value: String(format: "%+.1f 秒", model.subtitleDelay))
                     }
                 }
                 if let source = model.session.source {
@@ -695,7 +691,6 @@ private struct PlaybackInfoSheet<Model: PlayerSurface>: View {
                     }
                 }
                 Section("实时") {
-                    LabeledContent("播放内核", value: model.engineName)
                     LabeledContent("时间", value: model.displayTime.clockString)
                     ForEach(Array(model.liveStatRows().enumerated()), id: \.offset) { _, row in
                         LabeledContent(row.0, value: row.1)
@@ -809,51 +804,3 @@ extension View {
     func playerHelp(_ text: String) -> some View { self }
 }
 #endif
-
-struct NativePlayerScreen: View {
-    @Bindable var model: NativePlayerController
-
-    var body: some View {
-        ZStack {
-            #if os(iOS)
-            PlayerGestureView(
-                volumeController: model.volumeController,
-                onTap: { model.toggleControls() },
-                onDoubleTap: { model.handleDoubleTap(xFraction: $0) },
-                onPan: { model.handlePan($0) },
-                onLongPress: { model.handleLongPress(began: $0) },
-                onPinch: { model.handlePinch(scale: $0) }
-            )
-            .ignoresSafeArea()
-            #else
-            PlayerPointerSurface(model: model)
-            #endif
-
-            if model.isBuffering {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.white)
-                    .allowsHitTesting(false)
-            }
-
-            if let hud = model.hud {
-                HUDView(hud: hud)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .padding(.top, 40)
-                    .allowsHitTesting(false)
-            }
-
-            PlayerScreenChrome(model: model)
-
-            if !model.isLocked, let segment = model.skipPrompt.segment {
-                SkipSegmentPlacement(title: segment.kind.title, leading: false, bottomPadding: model.controlsVisible ? 96 : 28) {
-                    model.skipCurrentSegment()
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-        #if os(macOS)
-        .playerKeyboardShortcuts(model)
-        #endif
-    }
-}

@@ -1,13 +1,13 @@
 import Foundation
 import Security
 
-enum Keychain {
+nonisolated enum Keychain {
     private static let service = "com.cn.Origin"
 
     #if os(macOS)
     /// macOS 优先使用与 iOS 相同的 Data Protection 钥匙串（按 Team 授权，重新编译不会弹密码框）；
     /// 签名缺少钥匙串权限时退回传统文件钥匙串
-    private static var useDataProtection = true
+    nonisolated(unsafe) private static var useDataProtection = true
     #endif
 
     private static func baseQuery(_ key: String, legacy: Bool = false) -> [String: Any] {
@@ -41,11 +41,6 @@ enum Keychain {
         return nil
     }
 
-    /// iCloud 钥匙串中的值。本机副本仍用 `string(for:)` 读取，避免同步未完成时丢掉登录状态。
-    static func synchronizableString(for key: String) -> String? {
-        read(itemQuery(key, synchronizable: true)).0
-    }
-
     static func data(for key: String) -> Data? {
         let (value, status) = readData(itemQuery(key, synchronizable: false))
         #if os(macOS)
@@ -72,7 +67,8 @@ enum Keychain {
         #endif
         let localOK = status == errSecSuccess
         if synchronizable {
-            _ = writeData(value, for: key, synchronizable: true)
+            let syncStatus = writeData(value, for: key, synchronizable: true)
+            return localOK && syncStatus == errSecSuccess
         }
         return localOK
     }
@@ -95,6 +91,12 @@ enum Keychain {
             _ = commit(value, for: key, synchronizable: true)
         }
         return localOK
+    }
+
+    /// 只动 iCloud 钥匙串里的那一份
+    @discardableResult
+    static func setSynchronizableData(_ value: Data?, for key: String) -> Bool {
+        writeData(value, for: key, synchronizable: true) == errSecSuccess
     }
 
     private static func commit(_ value: String?, for key: String, synchronizable: Bool) -> Bool {

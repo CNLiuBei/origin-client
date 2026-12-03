@@ -18,12 +18,7 @@ enum PlaybackAudioSession {
     }
 }
 
-enum PlaybackEngineKind {
-    case native
-    case ffmpeg
-}
-
-/// 一次播放的上下文：地址、引擎、字幕，以及向服务器上报进度
+/// 一次播放的上下文：地址、字幕，以及向服务器上报进度
 @Observable
 final class PlaybackSession: Identifiable {
     let id = UUID()
@@ -31,7 +26,6 @@ final class PlaybackSession: Identifiable {
     let source: MediaSourceInfo?
     let url: URL
     let headers: [String: String]
-    let engine: PlaybackEngineKind
     let externalSubtitles: [ExternalSubtitle]
     let startTime: TimeInterval
     let isTranscoding: Bool
@@ -64,14 +58,13 @@ final class PlaybackSession: Identifiable {
         return episodes[index - 1]
     }
 
-    init(item: MediaItem, source: MediaSourceInfo?, url: URL, headers: [String: String], engine: PlaybackEngineKind,
+    init(item: MediaItem, source: MediaSourceInfo?, url: URL, headers: [String: String],
          externalSubtitles: [ExternalSubtitle], startTime: TimeInterval, isTranscoding: Bool, isOffline: Bool,
          playSessionID: String, client: (any MediaServerClient)?) {
         self.item = item
         self.source = source
         self.url = url
         self.headers = headers
-        self.engine = engine
         self.externalSubtitles = externalSubtitles
         self.startTime = startTime
         self.isTranscoding = isTranscoding

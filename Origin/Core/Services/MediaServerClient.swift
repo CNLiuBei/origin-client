@@ -42,17 +42,6 @@ struct MediaSegment: Hashable, Sendable, Identifiable {
             case .credits, .preview: false
             }
         }
-
-        static func fromServer(_ raw: String) -> Kind? {
-            switch raw.lowercased() {
-            case "intro", "opening": .intro
-            case "recap", "previously": .recap
-            case "commercial", "advertisement", "ad": .commercial
-            case "outro", "credits", "ending", "endcredits": .credits
-            case "preview": .preview
-            default: nil
-            }
-        }
     }
 
     let id: String
@@ -62,15 +51,6 @@ struct MediaSegment: Hashable, Sendable, Identifiable {
 
     func contains(_ time: TimeInterval) -> Bool {
         time >= start && time < end - 0.6
-    }
-
-    /// 丢掉过短或长得不像标记的区间
-    static func sanitized(_ segments: [MediaSegment]) -> [MediaSegment] {
-        segments.filter { segment in
-            let length = segment.end - segment.start
-            return segment.start >= 0 && length >= 1 && length <= 20 * 60
-        }
-        .sorted { $0.start < $1.start }
     }
 }
 
@@ -89,7 +69,7 @@ struct PlaybackReport: Sendable {
 protocol MediaServerClient: AnyObject, Sendable {
     var account: ServerAccount { get }
     var supportsFavorites: Bool { get }
-    /// 服务器能否把不兼容的文件转封装/转码成 HLS，交给系统播放器
+    /// 服务器能否把本机放不了的文件转码成 HLS
     var supportsHLS: Bool { get }
     /// 服务器是否支持媒体库的排序与筛选参数
     var supportsLibraryQuery: Bool { get }
@@ -115,6 +95,12 @@ protocol MediaServerClient: AnyObject, Sendable {
 
     /// 请求播放器时附带的 HTTP 头
     var streamHeaders: [String: String] { get }
+    /// 给各条线路登记登录头。图片可能在任何请求之前就开始加载
+    func activate()
+    /// 按当前网络选一个能连上的地址，后面的请求和播放地址都走它
+    func prepareConnection() async
+    /// 把服务器给的播放、字幕或下载地址改到当前线路上
+    func redirect(_ url: URL) async -> URL
     /// 服务器端转封装 / 转码后的 HLS 地址
     func hlsURL(for item: MediaItem, source: MediaSourceInfo, playSessionID: String) -> URL?
 
@@ -124,25 +110,4 @@ protocol MediaServerClient: AnyObject, Sendable {
 }
 
 extension MediaServerClient {
-    func segments(for item: MediaItem) async -> [MediaSegment] { [] }
-
-    /// 按当前网络选一个能连上的地址，后面的请求和播放地址都走它。
-    func prepareConnection() async {
-        let route = await ServerRoute.shared.resolve(
-            account.connectionURL,
-            timeout: account.advanced.timeout,
-            allowsInsecureTLS: account.advanced.allowsInsecureTLS,
-            alternates: account.backupLines.map(\.url)
-        )
-        MediaRequestAuth.register(route, headers: streamHeaders)
-    }
-
-    /// 剧集中当前单集之后的下一集
-    func nextEpisode(after episode: MediaItem) async -> MediaItem? {
-        guard episode.kind == .episode, let seriesID = episode.seriesID,
-              let all = try? await episodes(seriesID: seriesID),
-              let index = all.firstIndex(where: { $0.id == episode.id }),
-              index + 1 < all.count else { return nil }
-        return all[index + 1]
-    }
-}
+    func segments(for item: MediaItem) async -> [MediaSegment] { [] }}

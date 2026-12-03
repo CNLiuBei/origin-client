@@ -9,3 +9,7 @@ Config/Secrets.xcconfig
 Config/Signing.local
 Vendor/
 .cursor/*.log
+core/target/
+core/apple/OriginCore/OriginCoreFFI.xcframework/
+core/apple/OriginCore/Sources/OriginCore/origin_core.swift
+core/apple/OriginCore/.build/

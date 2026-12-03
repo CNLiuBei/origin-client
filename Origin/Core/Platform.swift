@@ -67,17 +67,6 @@ enum ImageDecoding {
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
-
-    /// 把任意格式的图片数据转成 JPEG（系统播放器的封面元数据只接受 JPEG）
-    @concurrent
-    static func jpegData(from data: Data, maxPixelSize: Int = 1200) async -> Data? {
-        guard let image = await decode(data, maxPixelSize: maxPixelSize) else { return nil }
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return output as Data
-    }
 }
 
 extension View {

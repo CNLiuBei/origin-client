@@ -31,13 +31,8 @@ final class ControlHandler {
             case ("POST", "/open"): return try await open(request)
             case ("POST", "/back"): return back(request)
             case ("POST", "/play"): return try await play(request)
+            case ("POST", "/play-url"): return playURL(request)
             case ("POST", "/player"): return player(request)
-            case ("POST", "/config"):
-                if let value = request.string("engine") {
-                    guard let engine = PlayerEngine(rawValue: value) else { return .error("engine 取值：auto / systemOnly / ffmpeg") }
-                    app.settings.engine = engine
-                }
-                return .json(["engine": app.settings.engine.rawValue])
             case ("POST", "/settings"):
                 openSettings()
                 return .ok
@@ -78,22 +73,15 @@ final class ControlHandler {
     }
 
     private func playerState() -> [String: Any]? {
-        switch app.player.active {
-        case let .native(controller):
-            return ["engine": "native", "title": controller.session.title, "playing": controller.isPlaying,
-                    "time": controller.currentTime.rounded(), "duration": controller.duration.isFinite ? controller.duration.rounded() : 0,
-                    "volume": controller.volume]
-        case let .ffmpeg(model):
-            var info: [String: Any] = ["engine": "ffmpeg", "title": model.session.title, "playing": model.isPlaying,
-                                       "buffering": model.isBuffering, "time": model.currentTime.rounded(),
-                                       "duration": model.duration.rounded(), "volume": model.volume,
-                                       "rate": model.rate, "controlsVisible": model.controlsVisible,
-                                       "audioTracks": model.audioTracks.map { $0.name }]
-            if let error = model.errorText { info["error"] = error }
-            return info
-        case nil:
-            return nil
-        }
+        guard let model = app.player.active else { return nil }
+        var info: [String: Any] = ["title": model.session.title, "playing": model.isPlaying,
+                                   "buffering": model.isBuffering, "time": model.currentTime.rounded(),
+                                   "duration": model.duration.rounded(), "volume": model.volume,
+                                   "rate": model.rate, "controlsVisible": model.controlsVisible,
+                                   "transcoding": model.session.isTranscoding,
+                                   "audioTracks": model.audioTracks.map { $0.name }]
+        if let error = model.errorText { info["error"] = error }
+        return info
     }
 
     private func sidebarDescription(_ item: SidebarItem?) -> String {
@@ -289,6 +277,21 @@ final class ControlHandler {
         return .json(["ok": true, "playing": summary(item)])
     }
 
+    /// 不经过服务器，直接播一个地址。用来试本地生成的样片
+    private func playURL(_ request: ControlRequest) -> ControlResponse {
+        guard let raw = request.string("url"), let url = URL(string: raw) else { return .error("缺少 url") }
+        var headers: [String: String] = [:]
+        if let header = request.string("header"), let colon = header.firstIndex(of: ":") {
+            headers[String(header[..<colon])] = header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        let item = MediaItem(id: "url-\(UUID().uuidString)", serverID: UUID(), kind: .movie, name: request.string("title") ?? url.lastPathComponent)
+        let session = PlaybackSession(item: item, source: nil, url: url, headers: headers, externalSubtitles: [],
+                                      startTime: request.double("start") ?? 0, isTranscoding: false, isOffline: false,
+                                      playSessionID: UUID().uuidString, client: nil)
+        app.player.present(session)
+        return .json(["ok": true])
+    }
+
     private func player(_ request: ControlRequest) -> ControlResponse {
         let presenter = app.player
         guard presenter.active != nil else { return .error("当前没有播放") }
@@ -300,14 +303,10 @@ final class ControlHandler {
         case "volume": presenter.adjustVolume(by: Float(value ?? 0.1))
         case "seek":
             guard let value else { return .error("seek 需要 value（秒）") }
-            switch presenter.active {
-            case let .ffmpeg(model): model.seek(to: value)
-            case let .native(controller): controller.skip(Int(value - controller.currentTime))
-            case nil: break
-            }
+            presenter.active?.seek(to: value)
         case "rate":
-            guard case let .ffmpeg(model) = presenter.active, let value else { return .error("仅 FFmpeg 引擎支持，需要 value") }
-            model.setRate(value)
+            guard let value else { return .error("rate 需要 value（倍速）") }
+            presenter.active?.setRate(value)
         case "fullscreen":
             NSApp.windows.first { windowName($0) == "player" }?.toggleFullScreen(nil)
         case "close": presenter.dismissPlayerWindow()
@@ -509,10 +508,10 @@ final class ControlHandler {
       POST /open     {id}                            在当前栏目中打开条目详情
       POST /back     {count?, root?}
       POST /settings                                 打开设置窗口
-      POST /config   {engine: auto|systemOnly|ffmpeg}   修改播放引擎设置
 
     播放
       POST /play   {id, resume?: true|false, source?}
+      POST /play-url {url, title?, header?: "名称: 值", start?}   不经过服务器直接播一个地址
       POST /player {action: toggle|forward|backward|seek|volume|rate|fullscreen|close, value?}
 
     通用界面操作（进程内无障碍树）

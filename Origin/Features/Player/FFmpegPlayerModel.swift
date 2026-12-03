@@ -7,13 +7,12 @@ import SwiftUI
 
 /// 按语言偏好自动挑选音轨
 nonisolated final class OriginPlayerOptions: KSOptions {
-    var preferredAudioCodes: [String] = []
+    var preferredAudio = LanguagePreference.auto
 
     override func wantedAudio(tracks: [MediaPlayerTrack]) -> Int? {
-        tracks.firstIndex { track in
-            guard let code = track.languageCode?.lowercased() else { return false }
-            return preferredAudioCodes.contains { code.hasPrefix($0) }
-        }
+        // 先认语言代码，文件没标语言时再看轨道标题
+        tracks.firstIndex { preferredAudio.matches($0.languageCode) }
+            ?? tracks.firstIndex { $0.languageCode == nil && preferredAudio.matches($0.name) }
     }
 }
 
@@ -106,15 +105,19 @@ final class FFmpegPlayerModel {
 
     private static func configureGlobals(_ settings: AppSettings) {
         KSOptions.firstPlayerType = KSMEPlayer.self
-        KSOptions.secondPlayerType = KSAVPlayer.self
+        // 打不开时直接报错，不让 KSPlayer 换成 AVPlayer 再试
+        KSOptions.secondPlayerType = nil
         KSOptions.isAutoPlay = true
         KSOptions.isSeekedAutoPlay = true
         KSOptions.canStartPictureInPictureAutomaticallyFromInline = true
+        // 播放直接连服务器。KSPlayer 默认会把系统的 HTTP 代理交给 FFmpeg，局域网里的服务器会被绕进代理软件
+        KSOptions.useSystemHTTPProxy = false
+        unsetenv("http_proxy")
     }
 
     private static func makeOptions(session: PlaybackSession, settings: AppSettings) -> OriginPlayerOptions {
         let options = OriginPlayerOptions()
-        options.preferredAudioCodes = settings.audioLanguage.codes
+        options.preferredAudio = settings.audioLanguage
         options.hardwareDecode = settings.hardwareDecode
         options.startPlayTime = session.startTime
         options.startPlayRate = Float(settings.defaultRate)
@@ -158,8 +161,11 @@ final class FFmpegPlayerModel {
             session.didStart()
             publishNowPlayingMetadata()
             configureRemoteCommands()
+            let generation = playbackGeneration
+            let sessionID = session.playSessionID
             Task {
                 try? await Task.sleep(for: .seconds(1.2))
+                guard generation == playbackGeneration, sessionID == session.playSessionID else { return }
                 addSubtitles()
             }
             scheduleHide()
@@ -230,7 +236,7 @@ final class FFmpegPlayerModel {
            let info = model.subtitleInfos.first(where: { $0.subtitleID == external.id }) {
             model.selectedSubtitleInfo = info
         } else if let embedded = model.subtitleInfos.first(where: { info in
-            preferred.codes.contains { info.name.lowercased().contains($0) } || preferred == .chinese && (info.name.contains("中") || info.name.contains("简") || info.name.contains("繁"))
+            preferred.matches((info as? MediaPlayerTrack)?.languageCode) || preferred.matches(info.name)
         }) {
             model.selectedSubtitleInfo = embedded
         } else if let external = session.externalSubtitles.first(where: \.isDefault),
@@ -443,13 +449,7 @@ final class FFmpegPlayerModel {
             do {
                 let nextSession = try await presenter.makeSession(for: item, resume: resume)
                 guard !closed, generation == playbackGeneration else { return }
-                if nextSession.engine == .ffmpeg {
-                    load(nextSession)
-                } else {
-                    close {
-                        presenter.present(nextSession)
-                    }
-                }
+                load(nextSession)
             } catch {
                 guard !closed, generation == playbackGeneration else { return }
                 errorText = error.localizedDescription
@@ -672,10 +672,11 @@ final class FFmpegPlayerModel {
     func handleLongPress(began: Bool) {
         guard !isLocked else { return }
         if began {
+            let fast = settings.longPressRate(over: rate)
             rateBeforeLongPress = rate
-            coordinator.playbackRate = Float(settings.longPressRate)
-            publishNowPlayingClock(playbackRate: settings.longPressRate)
-            hud = .rate(settings.longPressRate)
+            coordinator.playbackRate = Float(fast)
+            publishNowPlayingClock(playbackRate: fast)
+            hud = .rate(fast)
             hudTask?.cancel()
         } else if let previous = rateBeforeLongPress {
             coordinator.playbackRate = Float(previous)
@@ -711,10 +712,6 @@ extension FFmpegPlayerModel: PlayerSurface {
             PlayerChapterMark(id: index, title: chapter.title, start: chapter.start)
         }
     }
-
-    var supportsSubtitleDelay: Bool { true }
-
-    var engineName: String { playerLayer?.player is KSMEPlayer ? "FFmpeg" : "AVPlayer" }
 
     func liveStatRows() -> [(String, String)] {
         guard let info = playerLayer?.player.dynamicInfo else { return [] }

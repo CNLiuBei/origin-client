@@ -1,7 +1,6 @@
-import AVKit
 import SwiftUI
 
-/// 独立的播放窗口：系统引擎使用 AVPlayerView，其余格式使用 FFmpeg 播放界面
+/// 独立的播放窗口
 struct PlayerWindowView: View {
     static let id = "player"
     @Environment(AppModel.self) private var app
@@ -9,18 +8,9 @@ struct PlayerWindowView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            switch app.player.active {
-            case let .native(controller):
-                ZStack {
-                    NativePlayerSurface(playerView: controller.playerView)
-                        .id(ObjectIdentifier(controller))
-                    NativePlayerScreen(model: controller)
-                }
-            case let .ffmpeg(model):
+            if let model = app.player.active {
                 FFmpegPlayerView(model: model)
                     .id(ObjectIdentifier(model))
-            case nil:
-                EmptyView()
             }
         }
         .frame(minWidth: 640, minHeight: 360)
@@ -33,7 +23,7 @@ struct PlayerWindowView: View {
                     .lineLimit(1)
             }
             .sharedBackgroundVisibility(.hidden)
-            if case let .ffmpeg(model) = app.player.active {
+            if let model = app.player.active {
                 ToolbarItem(placement: .primaryAction) {
                     PlayerStatusLabel(model: model)
                 }
@@ -42,21 +32,11 @@ struct PlayerWindowView: View {
         }
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .windowToolbarFullScreenVisibility(.onHover)
-        .onChange(of: isPictureInPicture) { _, active in
+        .onChange(of: app.player.active?.isPictureInPicture ?? false) { _, active in
             guard app.player.active != nil else { return }
             PlayerWindowChrome.setVisible(!active)
         }
         .onDisappear { app.player.playerWindowClosed() }
-    }
-}
-
-extension PlayerWindowView {
-    private var isPictureInPicture: Bool {
-        switch app.player.active {
-        case let .native(controller): controller.isPictureInPicture
-        case let .ffmpeg(model): model.isPictureInPicture
-        case nil: false
-        }
     }
 }
 
@@ -112,22 +92,10 @@ private struct PlayerStatusLabel: View {
     }
 }
 
-private struct NativePlayerSurface: NSViewRepresentable {
-    let playerView: AVPlayerView
-
-    func makeNSView(context _: Context) -> AVPlayerView { playerView }
-    func updateNSView(_: AVPlayerView, context _: Context) {}
-}
-
 extension PlayerPresenter {
     /// 窗口标题，如「公寓黑风暴 第1季 第1集 - 公寓内暗藏不知名巨款」
     var activeTitle: String? {
-        let session: PlaybackSession? = switch active {
-        case let .native(controller): controller.session
-        case let .ffmpeg(model): model.session
-        case nil: nil
-        }
-        guard let session else { return nil }
+        guard let session = active?.session else { return nil }
         let item = session.item
         guard item.kind == .episode else { return session.title }
         let label = [item.seasonNumber.map { "第\($0)季" }, item.episodeNumber.map { "第\($0)集" }].compactMap(\.self).joined(separator: " ")
@@ -135,29 +103,16 @@ extension PlayerPresenter {
     }
 
     func togglePlay() {
-        switch active {
-        case let .native(controller): controller.togglePlay()
-        case let .ffmpeg(model): model.togglePlay()
-        case nil: break
-        }
+        active?.togglePlay()
     }
 
     func skip(forward: Bool) {
         let settings = app.settings
-        let seconds = forward ? settings.skipForward : -settings.skipBackward
-        switch active {
-        case let .native(controller): controller.skip(seconds)
-        case let .ffmpeg(model): model.skip(seconds)
-        case nil: break
-        }
+        active?.skip(forward ? settings.skipForward : -settings.skipBackward)
     }
 
     func adjustVolume(by delta: Float) {
-        switch active {
-        case let .native(controller): controller.adjustVolume(by: delta)
-        case let .ffmpeg(model): model.adjustVolume(by: delta)
-        case nil: break
-        }
+        active?.adjustVolume(by: delta)
     }
 }
 

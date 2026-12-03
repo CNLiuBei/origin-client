@@ -3,18 +3,13 @@ import SwiftUI
 /// 设置首页只列分组入口，具体选项放进各自的子页面
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
+    @State private var confirmReset = false
 
     var body: some View {
         Form {
-            #if os(macOS)
-            ServerSettingsSection()
-            #endif
             Section {
-                row("播放", symbol: "play.fill", color: .red, value: app.settings.engine.shortTitle) {
-                    SettingsPage("播放") {
-                        EngineSettingsSection()
-                        PlaybackSettingsSection()
-                    }
+                row("播放", symbol: "play.fill", color: .red, value: app.settings.defaultRate.formatted() + "×") {
+                    SettingsPage("播放") { PlaybackSettingsSection() }
                 }
                 row("音频与字幕", symbol: "captions.bubble.fill", color: .orange, value: app.settings.audioLanguage.title) {
                     SettingsPage("音频与字幕") {
@@ -33,7 +28,12 @@ struct SettingsView: View {
                 }
                 row("存储", symbol: "internaldrive.fill", color: .gray,
                     value: ByteCountFormatter.string(fromByteCount: Int64(app.downloads.totalSize), countStyle: .file)) {
-                    SettingsPage("存储") { StorageSettingsSection() }
+                    SettingsPage("存储") {
+                        StorageSettingsSection()
+                        #if os(iOS)
+                        CellularDownloadSection()
+                        #endif
+                    }
                 }
             }
             Section {
@@ -41,10 +41,18 @@ struct SettingsView: View {
                     SettingsPage("关于") { AboutSettingsSection() }
                 }
             }
+            Section {
+                Button("恢复默认设置", role: .destructive) { confirmReset = true }
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("设置")
         .inlineNavigationTitle()
+        .confirmationDialog("恢复默认设置？", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("恢复默认", role: .destructive) { app.settings.resetToDefaults() }
+        } message: {
+            Text("播放、音频与字幕和元数据的选项会回到默认值，并同步到其他设备。服务器、登录状态、TMDB 访问令牌和下载不受影响。")
+        }
     }
 
     private func row(_ title: String, symbol: String, color: Color, value: String,
@@ -89,71 +97,7 @@ private struct SettingsPage<Content: View>: View {
     }
 }
 
-// MARK: - 服务器
-
-#if os(macOS)
-private struct ServerSettingsSection: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        Section("服务器") {
-            NavigationLink(value: Route.servers) {
-                if let account = app.activeAccount {
-                    HStack(spacing: 12) {
-                        ServerAccountIcon(account: account, size: 40)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(account.name)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(detail(for: account))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                } else {
-                    Label("添加媒体服务器", systemImage: "plus")
-                }
-            }
-            .accessibilityHint("管理服务器")
-        }
-    }
-
-    private func detail(for account: ServerAccount) -> String {
-        var parts = [account.kind.displayName]
-        if !account.username.isEmpty { parts.append(account.username) }
-        if let host = account.baseURL.hostWithPort { parts.append(host) }
-        return parts.joined(separator: " · ")
-    }
-}
-#endif
-
 // MARK: - 播放
-
-private struct EngineSettingsSection: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        @Bindable var settings = app.settings
-        Section {
-            Picker("播放内核", selection: $settings.engine) {
-                ForEach(PlayerEngine.allCases) { engine in
-                    Text(engine.shortTitle)
-                        .accessibilityLabel(engine.title)
-                        .tag(engine)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
-            .accessibilityLabel("播放内核")
-        } header: {
-            Text("播放内核")
-        } footer: {
-            Text(settings.engine.footnote)
-        }
-    }
-}
 
 private struct PlaybackSettingsSection: View {
     @Environment(AppModel.self) private var app
@@ -173,13 +117,13 @@ private struct PlaybackSettingsSection: View {
             }
             .pickerStyle(.menu)
             Picker("默认倍速", selection: $settings.defaultRate) {
-                ForEach([0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                ForEach(AppSettings.defaultRates, id: \.self) { rate in
                     Text(rate.formatted() + "×").tag(rate)
                 }
             }
             .pickerStyle(.menu)
             Picker("长按倍速", selection: $settings.longPressRate) {
-                ForEach([1.5, 2.0, 3.0], id: \.self) { rate in
+                ForEach(AppSettings.longPressRates.filter { $0 > settings.defaultRate }, id: \.self) { rate in
                     Text(rate.formatted() + "×").tag(rate)
                 }
             }
@@ -199,7 +143,7 @@ private struct PlaybackSettingsSection: View {
         } header: {
             Text("播放控制")
         } footer: {
-            Text("有标记时，询问会显示跳过按钮，自动跳过会直接跳过。片头含前情和广告，片尾含预告。")
+            Text("有标记时，询问会显示跳过按钮，自动跳过会直接跳过。片头含前情和广告，片尾含预告。长按倍速总是比默认倍速快。")
         }
     }
 }
@@ -243,8 +187,6 @@ private struct SubtitleStyleSection: View {
             Toggle("半透明背景", isOn: $settings.subtitleBackground)
         } header: {
             Text("字幕样式")
-        } footer: {
-            Text("只影响 FFmpeg 内核。系统播放器沿用系统的字幕样式。")
         }
     }
 
@@ -447,6 +389,8 @@ private struct MetadataSettingsSection: View {
             invalidateCheck()
         }
         .onChange(of: settings.customTMDBToken) {
+            // 粘贴后不按回车就离开页面，也要立刻用上新令牌
+            app.refreshTMDB()
             invalidateCheck()
         }
     }
@@ -523,7 +467,8 @@ private struct StorageSettingsSection: View {
             Button("清除", role: .destructive) {
                 URLCache.shared.removeAllCachedResponses()
                 ImageLoader.clearMemory()
-                cacheSize = URLCache.shared.currentDiskUsage
+                // 系统在后台删文件，这时读到的还是清除前的大小
+                cacheSize = 0
             }
         } message: {
             Text("已缓存的海报和剧照会在下次浏览时重新下载。")
@@ -534,6 +479,21 @@ private struct StorageSettingsSection: View {
         ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .file)
     }
 }
+
+#if os(iOS)
+private struct CellularDownloadSection: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        @Bindable var settings = app.settings
+        Section {
+            Toggle("使用蜂窝网络下载", isOn: $settings.cellularDownloads)
+        } footer: {
+            Text("关闭后，没连 Wi-Fi 时下载会停下等待，连上后自动继续。正在下载和已暂停的任务也按这个开关来。只影响这台设备。")
+        }
+    }
+}
+#endif
 
 // MARK: - 关于
 
@@ -547,6 +507,9 @@ private struct AboutSettingsSection: View {
     private static let telegramBlue = Color(red: 0x26 / 255, green: 0xA5 / 255, blue: 0xE4 / 255)
     private static let qqBlue = Color(red: 0x1E / 255, green: 0xBA / 255, blue: 0xFC / 255)
 
+    @Environment(AppModel.self) private var app
+    @State private var copied = false
+
     var body: some View {
         Section {
             HStack(spacing: 12) {
@@ -554,13 +517,17 @@ private struct AboutSettingsSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Origin")
                         .font(.headline)
-                    Text("版本 \(DeviceInfo.version)")
+                    Text("版本 \(DeviceInfo.version)（\(DeviceInfo.build)）")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
             .accessibilityElement(children: .combine)
+
+            Button(action: copyDiagnostics) {
+                Label(copied ? "已拷贝" : "拷贝诊断信息", systemImage: copied ? "checkmark" : "doc.on.doc")
+            }
 
             communityLink("GitHub", asset: "BrandGitHub", tint: .primary, appScheme: nil, web: Self.github)
             communityLink("Telegram", asset: "BrandTelegram", tint: Self.telegramBlue, appScheme: Self.telegramApp, web: Self.telegram)
@@ -575,7 +542,30 @@ private struct AboutSettingsSection: View {
         } header: {
             Text("关于")
         } footer: {
-            Text("本产品使用 TMDB API，但未获得 TMDB 的认可或认证。播放内核使用 KSPlayer 与 FFmpeg（GPL-3.0）。")
+            Text("反馈问题时附上诊断信息，里面只有版本、设备型号、系统版本和播放设置，不含服务器地址和账号。本产品使用 TMDB API，但未获得 TMDB 的认可或认证。播放内核使用 KSPlayer 与 FFmpeg（GPL-3.0）。")
+        }
+    }
+
+    private func copyDiagnostics() {
+        let settings = app.settings
+        let kinds = Set(app.accounts.map(\.kind.displayName)).sorted().joined(separator: "、")
+        let text = [
+            "Origin \(DeviceInfo.version)（\(DeviceInfo.build)）",
+            "设备：\(DeviceInfo.hardwareModel)",
+            "系统：\(DeviceInfo.systemVersion)",
+            "硬件解码：\(settings.hardwareDecode ? "开" : "关")",
+            "服务器类型：\(kinds.isEmpty ? "无" : kinds)",
+        ].joined(separator: "\n")
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+        copied = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            copied = false
         }
     }
 

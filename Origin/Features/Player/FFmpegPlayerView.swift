@@ -176,20 +176,6 @@ private struct SubtitleOverlay: View {
     }
 }
 
-
-struct SkipPromptButton: View {
-    var state: SkipPromptState
-    let action: () -> Void
-
-    var body: some View {
-        if let segment = state.segment {
-            Button(segment.kind.title, systemImage: "forward.fill", action: action)
-                .buttonStyle(.glassProminent)
-                .accessibilityLabel(segment.kind.title)
-        }
-    }
-}
-
 struct SkipSegmentPlacement: View {
     let title: String
     var leading = false

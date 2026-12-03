@@ -15,6 +15,9 @@ packages:
   # 本地依赖，由 scripts/bootstrap.sh 拉取（KSPlayer 2.3.4 为最后一个可在真机使用的 GPL 源码版本）
   KSPlayer:
     path: Vendor/KSPlayer
+  # Rust 写的跨平台核心，由 scripts/build-core.sh 编译并生成 Swift 绑定
+  OriginCore:
+    path: core/apple/OriginCore
 
 settings:
   base:
@@ -26,6 +29,29 @@ settings:
     DEAD_CODE_STRIPPING: YES
 
 targets:
+  OriginCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: OriginCoreTests
+      - path: Origin/Core/Services/MediaRequestAuth.swift
+      - path: Origin/Core/Services/HTTPClient.swift
+      - path: Origin/Core/Services/DirectDNS.swift
+      - path: Origin/Core/Services/PlatformStore.swift
+      - path: Origin/Core/Models/ServerAccount.swift
+      - path: Origin/Core/Models/MediaModels.swift
+      - path: Origin/Core/Services/Keychain.swift
+      - path: Origin/Core/Services/CoreBridge.swift
+      - path: Origin/Core/Services/MediaServerClient.swift
+      - path: OriginMac/Debug/ControlHTTP.swift
+    dependencies:
+      - package: OriginCore
+        product: OriginCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.cn.OriginCoreTests
+
   OriginUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -51,6 +77,8 @@ targets:
     dependencies:
       - package: KSPlayer
         product: KSPlayer
+      - package: OriginCore
+        product: OriginCore
     info:
       path: Origin/Info.plist
       properties:
@@ -137,6 +165,8 @@ targets:
     dependencies:
       - package: KSPlayer
         product: KSPlayer
+      - package: OriginCore
+        product: OriginCore
     entitlements:
       path: OriginMac/OriginMac.entitlements
       properties:

@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 import Network
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 /// 局域网里发现的媒体服务器。飞牛影视和 Plex 来自 Bonjour，Jellyfin 和 Emby 来自 7359 端口的 UDP 广播。
 struct DiscoveredServer: Identifiable, Hashable {
@@ -41,8 +44,42 @@ final class LocalServerBrowser {
         ("_plexmediasvr._tcp", .plex),
     ]
 
+    #if os(iOS)
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var pausedInBackground = false
+
+    /// 进后台就停止发现，回前台再重新开始。挂起期间系统会回收套接字和 Bonjour 浏览，留着的那些回来后已经不能用。
+    private func observeLifecycle() {
+        guard lifecycleObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.browseTasks.isEmpty else { return }
+                self.pausedInBackground = true
+                self.stop()
+            }
+        })
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.pausedInBackground else { return }
+                self.pausedInBackground = false
+                self.restart()
+            }
+        })
+    }
+    #endif
+
     func start() {
         monitorPath()
+        #if os(iOS)
+        observeLifecycle()
+        // 后台被网络变化等唤起时不重新开始，等回到前台
+        guard !pausedInBackground else { return }
+        #endif
         guard browseTasks.isEmpty else { return }
         isSearching = true
         session = UUID()
@@ -524,7 +561,7 @@ private nonisolated enum DiscoveryAddress {
     }
 
     private static func key(_ address: String) -> String {
-        var text = address.lowercased()
+        let text = address.lowercased()
         guard !text.isEmpty else { return "" }
         if text.hasPrefix("["), let end = text.firstIndex(of: "]") {
             let host = text[text.index(after: text.startIndex)..<end]
@@ -562,6 +599,16 @@ private nonisolated final class BroadcastFinder: @unchecked Sendable {
     }
 
     private func open(_ onFound: @escaping @Sendable (BroadcastAnnouncement) -> Void) {
+        guard timer == nil else { return }
+        self.onFound = onFound
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .seconds(3), leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in self?.announce() }
+        timer.resume()
+        self.timer = timer
+    }
+
+    private func openSocket() {
         guard source == nil else { return }
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return }
@@ -569,6 +616,8 @@ private nonisolated final class BroadcastFinder: @unchecked Sendable {
         let optionLength = socklen_t(MemoryLayout.size(ofValue: yes))
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, optionLength)
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, optionLength)
+        // App 挂起久了系统会回收套接字，之后再往里写默认会收到 SIGPIPE，整个进程直接退出
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, optionLength)
         var local = sockaddr_in()
         local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         local.sin_family = sa_family_t(AF_INET)
@@ -584,41 +633,51 @@ private nonisolated final class BroadcastFinder: @unchecked Sendable {
         let flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         self.fd = fd
-        self.onFound = onFound
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in self?.drain() }
         source.setCancelHandler { close(fd) }
         source.resume()
         self.source = source
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .seconds(3), leeway: .milliseconds(200))
-        timer.setEventHandler { [weak self] in self?.announce() }
-        timer.resume()
-        self.timer = timer
+    }
+
+    private func closeSocket() {
+        source?.cancel()
+        source = nil
+        fd = -1
     }
 
     private func teardown() {
         timer?.cancel()
         timer = nil
-        source?.cancel()
-        source = nil
+        closeSocket()
         onFound = nil
-        fd = -1
+    }
+
+    /// 套接字已经被系统回收或关闭，不能再用，要换一个新的
+    private static func isDead(_ code: Int32) -> Bool {
+        code == EPIPE || code == ENOTCONN || code == EBADF || code == ENOTSOCK || code == ECONNRESET
     }
 
     private func announce() {
+        // 上一个套接字被回收后，在这里重新建一个
+        if fd < 0 { openSocket() }
         guard fd >= 0 else { return }
         let payloads = ["Who is JellyfinServer?", "who is EmbyServer?"].compactMap { $0.data(using: .utf8) }
         for var target in Self.targets() {
             target.sin_port = UInt16(7359).bigEndian
             for payload in payloads {
-                payload.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    _ = withUnsafePointer(to: &target) {
+                let failure: Int32 = payload.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return 0 }
+                    let sent = withUnsafePointer(to: &target) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { pointer in
                             sendto(fd, base, raw.count, 0, pointer, socklen_t(MemoryLayout<sockaddr_in>.size))
                         }
                     }
+                    return sent < 0 ? errno : 0
+                }
+                if Self.isDead(failure) {
+                    closeSocket()
+                    return
                 }
             }
         }
@@ -628,7 +687,11 @@ private nonisolated final class BroadcastFinder: @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: 2048)
         while fd >= 0 {
             let count = recv(fd, &buffer, buffer.count, 0)
-            if count < 0 { return }
+            if count < 0 {
+                // 被回收的套接字会一直报可读，不关掉的话这里会空转
+                if Self.isDead(errno) { closeSocket() }
+                return
+            }
             guard count > 0,
                   let reply = try? JSONDecoder().decode(Reply.self, from: Data(buffer.prefix(count))),
                   let url = URL(string: reply.address),

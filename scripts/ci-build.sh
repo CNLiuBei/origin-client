@@ -13,7 +13,9 @@ target=${1:-all}
 build_number=${BUILD_NUMBER:-$(date +%y%m%d%H%M)}
 dist=build/dist
 mkdir -p "$dist"
-[[ -d Origin.xcodeproj ]] || xcodegen generate
+scripts/build-core.sh
+scripts/build-ffmpeg.sh
+[[ -d Origin.xcodeproj && ! project.yml -nt Origin.xcodeproj/project.pbxproj ]] || xcodegen generate
 
 compile() {
     local scheme=$1 destination=$2 data=$3

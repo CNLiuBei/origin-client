@@ -1,4 +1,5 @@
 import Foundation
+import OriginCore
 
 enum ServerKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case jellyfin
@@ -88,6 +89,12 @@ struct MediaLibrary: Identifiable, Hashable, Codable, Sendable {
         return "\(serverName) · \(name)"
     }
 
+    /// 列表身份。Plex 的资料库编号每台服务器都从 1 开始，不能单用 `id`。
+    var listID: String {
+        guard let serverID else { return id }
+        return "\(serverID.uuidString)|\(id)"
+    }
+
     init(id: String, name: String, kind: LibraryKind, imageURL: URL?, serverID: UUID? = nil, serverName: String? = nil) {
         self.id = id
         self.name = name
@@ -126,7 +133,7 @@ struct MediaPerson: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let name: String
     let role: String?
-    let imageURL: URL?
+    var imageURL: URL?
 }
 
 struct MediaStreamInfo: Identifiable, Hashable, Codable, Sendable {
@@ -146,7 +153,7 @@ struct MediaStreamInfo: Identifiable, Hashable, Codable, Sendable {
     let isForced: Bool
     let isExternal: Bool
     /// 外挂字幕的下载地址（已带鉴权参数）
-    let deliveryURL: URL?
+    var deliveryURL: URL?
     let channels: Int?
     let width: Int?
     let height: Int?
@@ -184,11 +191,6 @@ struct MediaStreamInfo: Identifiable, Hashable, Codable, Sendable {
         default: "\(channels) 声道"
         }
     }
-
-    var isTextSubtitle: Bool {
-        guard kind == .subtitle, let codec = codec?.lowercased() else { return false }
-        return ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "mov_text", "tx3g", "text", "ttml"].contains(codec)
-    }
 }
 
 struct MediaSourceInfo: Identifiable, Hashable, Codable, Sendable {
@@ -198,9 +200,9 @@ struct MediaSourceInfo: Identifiable, Hashable, Codable, Sendable {
     let size: Int64?
     let bitrate: Int?
     let path: String?
-    let streams: [MediaStreamInfo]
+    var streams: [MediaStreamInfo]
     /// 直连播放地址（已带鉴权参数）
-    let directURL: URL?
+    var directURL: URL?
 
     var videoStream: MediaStreamInfo? { streams.first { $0.kind == .video } }
     var audioStreams: [MediaStreamInfo] { streams.filter { $0.kind == .audio } }
@@ -224,6 +226,8 @@ struct UserState: Hashable, Codable, Sendable {
 struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let serverID: UUID
+    /// 首页、搜索这些会把多台服务器放进同一个列表时用。服务器自己的 `id` 会重复。
+    var listID: String { "\(serverID.uuidString)|\(id)" }
     let kind: MediaKind
     let name: String
     var originalTitle: String?
@@ -271,7 +275,7 @@ struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     }
 
     var isResumable: Bool {
-        userState.playbackPosition > 30 && progress < 0.95
+        OriginCore.isResumable(position: userState.playbackPosition, runtime: runtime)
     }
 
     var episodeLabel: String? {
@@ -303,8 +307,32 @@ struct MediaItem: Identifiable, Hashable, Codable, Sendable {
         return seasonNumber.map { "S\($0):E\(e)" } ?? "E\(e)"
     }
 
+    /// 去掉地址里的登录令牌，避免写进本机下载记录
+    func strippingCredentials() -> MediaItem {
+        var copy = self
+        copy.posterURL = posterURL?.strippingCredentials()
+        copy.backdropURL = backdropURL?.strippingCredentials()
+        copy.thumbURL = thumbURL?.strippingCredentials()
+        copy.logoURL = logoURL?.strippingCredentials()
+        copy.people = people.map { person in
+            var person = person
+            person.imageURL = person.imageURL?.strippingCredentials()
+            return person
+        }
+        copy.mediaSources = mediaSources.map { source in
+            var source = source
+            source.directURL = source.directURL?.strippingCredentials()
+            source.streams = source.streams.map { stream in
+                var stream = stream
+                stream.deliveryURL = stream.deliveryURL?.strippingCredentials()
+                return stream
+            }
+            return source
+        }
+        return copy
+    }
+
     var tmdbID: String? { providerIDs["tmdb"] }
-    var imdbID: String? { providerIDs["imdb"] }
 }
 
 struct PagedResult: Sendable {

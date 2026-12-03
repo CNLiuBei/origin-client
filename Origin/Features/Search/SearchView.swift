@@ -52,7 +52,7 @@ struct SearchView: View {
             // 各服务器同时搜索，按列表顺序合并，连不上的那台不拖住别的
             let tasks = accounts.compactMap { account -> Task<[MediaItem], Never>? in
                 guard let client = app.client(for: account.id) else { return nil }
-                return Task { (try? await client.search(term, limit: 40)) ?? [] }
+                return Task { (try? await client.search(term, limit: 80)) ?? [] }
             }
             let merged = await withTaskCancellationHandler {
                 var merged: [MediaItem] = []
@@ -62,7 +62,8 @@ struct SearchView: View {
                 for task in tasks { task.cancel() }
             }
             guard !Task.isCancelled else { return }
-            results = merged
+            // 服务器会按演员、简介、整季单集做模糊匹配，这里只留下片名对得上的，并按接近程度排
+            results = SearchRanking.rank(merged, term: term)
             shownTerm = term
             isSearching = false
         }
@@ -134,7 +135,7 @@ struct SearchView: View {
                         Text(title).font(.title3.bold())
                         if title == "单集" {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14, alignment: .top)], spacing: 16) {
-                                ForEach(items) { item in
+                                ForEach(items, id: \.listID) { item in
                                     NavigationLink(value: item) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             ThumbCard(item: item)
@@ -148,7 +149,7 @@ struct SearchView: View {
                             }
                         } else {
                             LazyVGrid(columns: columns, spacing: 18) {
-                                ForEach(items) { item in
+                                ForEach(items, id: \.listID) { item in
                                     NavigationLink(value: item) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             PosterCard(item: item)
@@ -189,5 +190,57 @@ struct SearchView: View {
         var list = recents.filter { $0 != term }
         list.insert(term, at: 0)
         recentData = (try? JSONEncoder().encode(Array(list.prefix(12)))) ?? Data()
+    }
+}
+
+/// 只认片名、原标题和单集自己的标题。演员、简介、剧名带出来的每一集都不算搜到。
+private enum SearchRanking {
+    static func rank(_ items: [MediaItem], term: String) -> [MediaItem] {
+        let query = normalize(term)
+        guard !query.isEmpty else { return [] }
+        var best: [String: (item: MediaItem, score: Int)] = [:]
+        for item in items {
+            guard let score = score(of: item, query: query) else { continue }
+            let key = item.listID
+            if let existing = best[key], existing.score >= score { continue }
+            best[key] = (item, score)
+        }
+        return best.values.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.item.name.localizedStandardCompare(rhs.item.name) == .orderedAscending
+        }.map(\.item)
+    }
+
+    private static func score(of item: MediaItem, query: String) -> Int? {
+        let names: [String?] = switch item.kind {
+        case .episode: [item.name, item.episodeLabel, item.originalTitle]
+        default: [item.name, item.originalTitle]
+        }
+        var best: Int?
+        for name in names {
+            guard let name else { continue }
+            let text = normalize(name)
+            guard !text.isEmpty else { continue }
+            let value: Int
+            if text == query {
+                value = 100
+            } else if text.hasPrefix(query) {
+                value = 80
+            } else if text.contains(query) {
+                value = 60
+            } else {
+                continue
+            }
+            best = max(best ?? 0, value)
+        }
+        guard var best else { return nil }
+        if item.kind == .movie || item.kind == .series { best += 5 }
+        return best
+    }
+
+    /// 忽略大小写、空格和标点，中英文片名可以按连续的字来对。
+    private static func normalize(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .filter { $0.isLetter || $0.isNumber }
     }
 }

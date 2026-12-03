@@ -1,5 +1,5 @@
---- a/Sources/KSPlayer/AVPlayer/KSPlayerLayer.swift	2026-11-15 18:36:28
-+++ b/Sources/KSPlayer/AVPlayer/KSPlayerLayer.swift	2026-11-15 18:34:38
+--- a/Sources/KSPlayer/AVPlayer/KSPlayerLayer.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/AVPlayer/KSPlayerLayer.swift	2026-12-02 15:58:02
 @@ -73,24 +73,41 @@
      @Published
      public var isPipActive = false {
@@ -124,9 +124,76 @@
      }
  
      private func updateNowPlayingInfo() {
---- a/Sources/KSPlayer/MEPlayer/MetalPlayView.swift	2026-11-15 18:36:28
-+++ b/Sources/KSPlayer/MEPlayer/MetalPlayView.swift	2026-11-14 19:41:51
-@@ -99,27 +99,86 @@
+--- a/Sources/KSPlayer/MEPlayer/FFmpegDecode.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/FFmpegDecode.swift	2026-12-02 15:58:02
+@@ -38,23 +38,6 @@
+         guard let codecContext, avcodec_send_packet(codecContext, packet.corePacket) == 0 else {
+             return
+         }
+-        // 需要avcodec_send_packet之后，properties的值才会变成FF_CODEC_PROPERTY_CLOSED_CAPTIONS
+-        if packet.assetTrack.mediaType == .video {
+-            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, packet.assetTrack.closedCaptionsTrack == nil {
+-                var codecpar = AVCodecParameters()
+-                codecpar.codec_type = AVMEDIA_TYPE_SUBTITLE
+-                codecpar.codec_id = AV_CODEC_ID_EIA_608
+-                if let subtitleAssetTrack = FFmpegAssetTrack(codecpar: codecpar) {
+-                    subtitleAssetTrack.name = "Closed Captions"
+-                    subtitleAssetTrack.startTime = packet.assetTrack.startTime
+-                    subtitleAssetTrack.timebase = packet.assetTrack.timebase
+-                    let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+-                    subtitleAssetTrack.subtitle = subtitle
+-                    packet.assetTrack.closedCaptionsTrack = subtitleAssetTrack
+-                    subtitle.decode()
+-                }
+-            }
+-        }
+         while true {
+             let result = avcodec_receive_frame(codecContext, coreFrame)
+             if result == 0, let inputFrame = coreFrame {
+@@ -66,6 +49,21 @@
+                     for i in 0 ..< inputFrame.pointee.nb_side_data {
+                         if let sideData = inputFrame.pointee.side_data[Int(i)]?.pointee {
+                             if sideData.type == AV_FRAME_DATA_A53_CC {
++                                // 新版 FFmpeg 不再在解码器上标记“带隐藏字幕”，看到第一份字幕数据时再建轨道
++                                if packet.assetTrack.closedCaptionsTrack == nil {
++                                    var codecpar = AVCodecParameters()
++                                    codecpar.codec_type = AVMEDIA_TYPE_SUBTITLE
++                                    codecpar.codec_id = AV_CODEC_ID_EIA_608
++                                    if let subtitleAssetTrack = FFmpegAssetTrack(codecpar: codecpar) {
++                                        subtitleAssetTrack.name = "Closed Captions"
++                                        subtitleAssetTrack.startTime = packet.assetTrack.startTime
++                                        subtitleAssetTrack.timebase = packet.assetTrack.timebase
++                                        let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
++                                        subtitleAssetTrack.subtitle = subtitle
++                                        packet.assetTrack.closedCaptionsTrack = subtitleAssetTrack
++                                        subtitle.decode()
++                                    }
++                                }
+                                 if let closedCaptionsTrack = packet.assetTrack.closedCaptionsTrack,
+                                    let subtitle = closedCaptionsTrack.subtitle
+                                 {
+--- a/Sources/KSPlayer/MEPlayer/KSMEPlayer.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/KSMEPlayer.swift	2026-12-02 15:58:02
+@@ -489,7 +489,15 @@
+         !isPlaying
+     }
+ 
+-    public func pictureInPictureController(_: AVPictureInPictureController, didTransitionToRenderSize _: CMVideoDimensions) {}
++    public func pictureInPictureController(_: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
++        #if os(macOS)
++        let size = CGSize(width: Int(newRenderSize.width), height: Int(newRenderSize.height))
++        runOnMainThread { [weak self] in
++            (self?.videoOutput as? MetalPlayView)?.pictureInPictureDidTransition(toRenderSize: size)
++        }
++        #endif
++    }
++
+     public func pictureInPictureController(_: AVPictureInPictureController, skipByInterval skipInterval: CMTime) async {
+         seek(time: currentPlaybackTime + skipInterval.seconds) { _ in }
+     }
+--- a/Sources/KSPlayer/MEPlayer/MetalPlayView.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/MetalPlayView.swift	2026-12-02 15:58:02
+@@ -99,27 +99,150 @@
      override public func didAddSubview(_ subview: UIView) {
          super.didAddSubview(subview)
          subview.translatesAutoresizingMaskIntoConstraints = false
@@ -151,19 +218,33 @@
 +
 +    #if os(macOS)
 +    private var pipObservers: [NSObjectProtocol] = []
++    private var followsPictureInPicture = false
++    private weak var pipWindow: NSWindow?
++    private weak var pipContentLayer: CALayer?
++    private var pipRenderSize: CGSize?
 +    private var pipSize: CGSize? {
 +        didSet { applyPictureInPictureSize() }
 +    }
 +
-+    /// macOS 的画中画窗口用 CALayerHost 按 1:1 像素镜像 displayLayer，不会做缩放，
-+    /// 只能让 displayLayer 的尺寸跟随画中画窗口，否则画面只显示左下角一块且不随窗口缩放
++    /// macOS 的画中画有两处要自己补：
++    /// 1. 系统把 displayLayer 的内容层原样搬进画中画窗口，大小和位置仍按 displayLayer 自己的 bounds 排，不会缩放，所以让 displayLayer 的尺寸跟随画中画窗口
++    /// 2. 系统还在内容层上面盖了一块不透明的黑色占位视图，16:9 的视频从离窗口底边 350 点处往上都被它挡住，窗口一拉大画面上半截就成了黑条，所以把内容层提到它上面
 +    public func followPictureInPictureWindow(_ follow: Bool) {
 +        pipObservers.forEach(NotificationCenter.default.removeObserver)
 +        pipObservers = []
++        followsPictureInPicture = follow
++        pipWindow = nil
++        pipRenderSize = nil
 +        guard follow else {
 +            pipSize = nil
++            // 内容层还在画中画窗口里时先留在上面，免得关闭动画里又露出黑块
++            if let pipContentLayer, pipContentLayer.superlayer === displayLayer {
++                setZPosition(0, of: pipContentLayer)
++            }
++            pipContentLayer = nil
 +            return
 +        }
++        raisePictureInPictureContent()
 +        let center = NotificationCenter.default
 +        for name in [NSWindow.didResizeNotification, NSWindow.didUpdateNotification, NSWindow.didChangeScreenNotification] {
 +            pipObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -174,21 +255,71 @@
 +        NSApp.windows.forEach(syncPictureInPicture)
 +    }
 +
++    /// 系统每次改完画中画里画面的大小都会回调，size 的单位是点
++    public func pictureInPictureDidTransition(toRenderSize size: CGSize) {
++        guard followsPictureInPicture, size.width > 1, size.height > 1 else { return }
++        pipRenderSize = size
++        updatePictureInPictureSize()
++    }
++
 +    private func syncPictureInPicture(window: NSWindow) {
 +        guard window !== self.window, String(describing: type(of: window)).contains("PIP"), window.isVisible else { return }
-+        let size = window.contentLayoutRect.size
-+        guard size.width > 1, size.height > 1 else { return }
-+        let sourceScale = self.window?.backingScaleFactor ?? 1
-+        let scale = window.backingScaleFactor / sourceScale
-+        let target = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-+        if target != pipSize { pipSize = target }
++        pipWindow = window
++        updatePictureInPictureSize()
++    }
++
++    private func updatePictureInPictureSize() {
++        raisePictureInPictureContent()
++        var target = pipRenderSize
++        if let pipWindow, pipWindow.isVisible {
++            // 图层尺寸以点为单位，和两个窗口所在屏幕的缩放倍数无关
++            let size = pipWindow.contentLayoutRect.size
++            if size.width > 1, size.height > 1 { target = size }
++        }
++        if let target, target != pipSize { pipSize = target }
++    }
++
++    private func raisePictureInPictureContent() {
++        if pipContentLayer == nil {
++            pipContentLayer = displayContentLayer
++        }
++        if let pipContentLayer {
++            setZPosition(1, of: pipContentLayer)
++        }
++    }
++
++    /// 画面实际所在的图层：平时是 displayLayer 的子图层，画中画期间被系统搬进画中画窗口
++    private var displayContentLayer: CALayer? {
++        if let ivar = class_getInstanceVariable(AVSampleBufferDisplayLayer.self, "_contentLayer"),
++           let encoding = ivar_getTypeEncoding(ivar), String(cString: encoding).hasPrefix("@"),
++           let layer = object_getIvar(displayLayer, ivar) as? CALayer
++        {
++            return layer
++        }
++        return displayLayer.sublayers?.first { String(describing: type(of: $0)).contains("ContentLayer") }
++    }
++
++    private func setZPosition(_ zPosition: CGFloat, of layer: CALayer) {
++        guard layer.zPosition != zPosition else { return }
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        layer.zPosition = zPosition
++        CATransaction.commit()
 +    }
 +
 +    private func applyPictureInPictureSize() {
 +        if let pipSize {
 +            NSLayoutConstraint.deactivate(displayConstraints)
 +            displayView.translatesAutoresizingMaskIntoConstraints = true
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
 +            displayView.frame = CGRect(origin: .zero, size: pipSize)
++            if displayLayer.bounds.size != pipSize {
++                displayLayer.bounds.size = pipSize
++            }
++            // 画中画期间播放窗口是隐藏的，系统不保证及时替 displayLayer 重新排版，这里立刻排一次，内容层才会跟上新尺寸
++            displayLayer.layoutSublayers()
++            CATransaction.commit()
 +        } else if !displayConstraints.isEmpty, displayView.translatesAutoresizingMaskIntoConstraints {
 +            displayView.translatesAutoresizingMaskIntoConstraints = false
 +            NSLayoutConstraint.activate(displayConstraints)
@@ -218,7 +349,7 @@
          }
      }
  
-@@ -152,6 +211,9 @@
+@@ -152,6 +275,9 @@
  
      public func invalidate() {
          displayLink.invalidate()
@@ -228,7 +359,7 @@
      }
  
      public func readNextFrame() {
-@@ -226,6 +288,7 @@
+@@ -226,6 +352,7 @@
              if formatDescription != nil {
                  displayView.removeFromSuperview()
                  displayView = AVSampleBufferDisplayView()
@@ -236,3 +367,98 @@
                  displayView.frame = frame
                  addSubview(displayView)
              }
+@@ -266,12 +393,19 @@
+     }
+ 
+     func clear() {
++        #if os(iOS)
++        guard UIApplication.shared.applicationState != .background else { return }
++        #endif
+         if let drawable = metalLayer.nextDrawable() {
+             render.clear(drawable: drawable)
+         }
+     }
+ 
+     func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum, size: CGSize) {
++        #if os(iOS)
++        // 后台提交 Metal 指令会被系统终止；画中画的 DisplayLayer 路径不受影响。
++        guard UIApplication.shared.applicationState != .background else { return }
++        #endif
+         metalLayer.drawableSize = size
+         metalLayer.pixelFormat = KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
+         let colorspace = pixelBuffer.colorspace
+--- a/Sources/KSPlayer/MEPlayer/Resample.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/Resample.swift	2026-12-02 15:58:02
+@@ -23,7 +23,7 @@
+ }
+ 
+ class VideoSwscale: FrameTransfer {
+-    private var imgConvertCtx: OpaquePointer?
++    private var imgConvertCtx: UnsafeMutablePointer<SwsContext>?
+     private var format: AVPixelFormat = AV_PIX_FMT_NONE
+     private var height: Int32 = 0
+     private var width: Int32 = 0
+@@ -41,7 +41,7 @@
+             outFrame = nil
+         } else {
+             let dstFormat = format.bestPixelFormat
+-            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, width, height, dstFormat, SWS_BICUBIC, nil, nil, nil)
++            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, width, height, dstFormat, Int32(SWS_BICUBIC.rawValue), nil, nil, nil)
+             outFrame = av_frame_alloc()
+             outFrame?.pointee.format = dstFormat.rawValue
+             outFrame?.pointee.width = width
+@@ -65,7 +65,7 @@
+ }
+ 
+ class VideoSwresample: FrameChange {
+-    private var imgConvertCtx: OpaquePointer?
++    private var imgConvertCtx: UnsafeMutablePointer<SwsContext>?
+     private var format: AVPixelFormat = AV_PIX_FMT_NONE
+     private var height: Int32 = 0
+     private var width: Int32 = 0
+@@ -112,7 +112,7 @@
+             pixelFormatType = dstFormat.osType()!
+ //            imgConvertCtx = sws_getContext(width, height, self.format, width, height, dstFormat, SWS_FAST_BILINEAR, nil, nil, nil)
+             // AV_PIX_FMT_VIDEOTOOLBOX格式是无法进行swscale的
+-            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, dstWidth, dstHeight, dstFormat, SWS_FAST_BILINEAR, nil, nil, nil)
++            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, dstWidth, dstHeight, dstFormat, Int32(SWS_FAST_BILINEAR.rawValue), nil, nil, nil)
+         }
+         pool = CVPixelBufferPool.create(width: dstWidth, height: dstHeight, bytesPerRowAlignment: linesize, pixelFormatType: pixelFormatType)
+     }
+--- a/Sources/KSPlayer/MEPlayer/SubtitleDecode.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/SubtitleDecode.swift	2026-12-02 15:58:02
+@@ -81,7 +81,6 @@
+         scale.shutdown()
+         avsubtitle_free(&subtitle)
+         if let codecContext {
+-            avcodec_close(codecContext)
+             avcodec_free_context(&self.codecContext)
+         }
+     }
+--- a/Sources/KSPlayer/MEPlayer/ThumbnailController.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/ThumbnailController.swift	2026-12-02 15:58:02
+@@ -71,7 +71,6 @@
+         }
+         var codecContext = try videoStream.pointee.codecpar.pointee.createContext(options: nil)
+         defer {
+-            avcodec_close(codecContext)
+             var codecContext: UnsafeMutablePointer<AVCodecContext>? = codecContext
+             avcodec_free_context(&codecContext)
+         }
+--- a/Sources/KSPlayer/MEPlayer/VideoToolboxDecode.swift	2026-12-02 15:58:02
++++ b/Sources/KSPlayer/MEPlayer/VideoToolboxDecode.swift	2026-12-02 15:58:02
+@@ -29,8 +29,12 @@
+ 
+     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+         if needReconfig {
+-            // 解决从后台切换到前台，解码失败的问题
+-            session = DecompressionSession(assetTrack: session.assetTrack, options: options)!
++            // 后台恢复时硬解资源可能仍不可用，交给上层回退软解，不能强制解包。
++            guard let replacement = DecompressionSession(assetTrack: session.assetTrack, options: options) else {
++                completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: kVTInvalidSessionErr)))
++                return
++            }
++            session = replacement
+             doFlushCodec()
+             needReconfig = false
+         }

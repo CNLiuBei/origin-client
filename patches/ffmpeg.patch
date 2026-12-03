@@ -1,0 +1,168 @@
+diff --git a/libavformat/bluray.c b/libavformat/bluray.c
+index ade5ae9..725ccbf 100644
+--- a/libavformat/bluray.c
++++ b/libavformat/bluray.c
+@@ -22,19 +22,39 @@
+ 
+ #include <libbluray/bluray.h>
+ 
++#include <string.h>
++
+ #include "libavutil/avstring.h"
+ #include "libavutil/error.h"
++#include "libavutil/mem.h"
+ #include "libavformat/url.h"
+ #include "libavutil/opt.h"
+ 
+ #define BLURAY_PROTO_PREFIX     "bluray:"
+ #define MIN_PLAYLIST_LENGTH     180     /* 3 min */
+ 
++#define ISO_BLOCK_SIZE          2048
++#define CHUNK_BLOCKS            512     /* 1 MiB read-ahead */
++#define CHUNK_COUNT             4
++
++typedef struct {
++    int64_t index;      /* chunk number, -1 when empty */
++    int blocks;         /* blocks actually present */
++    unsigned stamp;
++    uint8_t *data;
++} BlurayChunk;
++
+ typedef struct {
+     const AVClass *class;
+ 
+     BLURAY *bd;
+ 
++    /* disc image behind another protocol (http, smb, ...) */
++    URLContext *image;
++    int64_t image_pos;
++    BlurayChunk chunks[CHUNK_COUNT];
++    unsigned clock;
++
+     int playlist;
+     int angle;
+     int chapter;
+@@ -101,17 +121,90 @@ static int check_disc_info(URLContext *h)
+     return 0;
+ }
+ 
++static BlurayChunk *image_chunk(BlurayContext *bd, int64_t index)
++{
++    BlurayChunk *chunk = &bd->chunks[0];
++    int64_t pos = index * CHUNK_BLOCKS * ISO_BLOCK_SIZE;
++    int size = 0;
++
++    for (int i = 0; i < CHUNK_COUNT; i++) {
++        if (bd->chunks[i].data && bd->chunks[i].index == index) {
++            bd->chunks[i].stamp = ++bd->clock;
++            return &bd->chunks[i];
++        }
++        if (bd->chunks[i].stamp < chunk->stamp)
++            chunk = &bd->chunks[i];
++    }
++
++    if (!chunk->data) {
++        chunk->data = av_malloc(CHUNK_BLOCKS * ISO_BLOCK_SIZE);
++        if (!chunk->data)
++            return NULL;
++    }
++    chunk->index  = -1;
++    chunk->blocks = 0;
++
++    /* sequential playback continues on the open connection; only jumps reconnect */
++    if (pos != bd->image_pos) {
++        if (ffurl_seek(bd->image, pos, SEEK_SET) < 0)
++            return NULL;
++        bd->image_pos = pos;
++    }
++    while (size < CHUNK_BLOCKS * ISO_BLOCK_SIZE) {
++        int ret = ffurl_read(bd->image, chunk->data + size, CHUNK_BLOCKS * ISO_BLOCK_SIZE - size);
++        if (ret <= 0)
++            break;
++        size += ret;
++    }
++    bd->image_pos += size;
++    if (size < ISO_BLOCK_SIZE) {
++        /* position is unknown after a failed read */
++        bd->image_pos = -1;
++        return NULL;
++    }
++
++    chunk->index  = index;
++    chunk->blocks = size / ISO_BLOCK_SIZE;
++    chunk->stamp  = ++bd->clock;
++    return chunk;
++}
++
++static int image_read_blocks(void *handle, void *buf, int lba, int num_blocks)
++{
++    BlurayContext *bd = handle;
++    uint8_t *out = buf;
++    int done = 0;
++
++    while (done < num_blocks) {
++        int64_t block = (int64_t)lba + done;
++        BlurayChunk *chunk = image_chunk(bd, block / CHUNK_BLOCKS);
++        int offset = block % CHUNK_BLOCKS;
++        int count;
++
++        if (!chunk || offset >= chunk->blocks)
++            break;
++        count = FFMIN(num_blocks - done, chunk->blocks - offset);
++        memcpy(out + (size_t)done * ISO_BLOCK_SIZE, chunk->data + (size_t)offset * ISO_BLOCK_SIZE,
++               (size_t)count * ISO_BLOCK_SIZE);
++        done += count;
++    }
++    return done > 0 ? done : -1;
++}
++
+ static int bluray_close(URLContext *h)
+ {
+     BlurayContext *bd = h->priv_data;
+     if (bd->bd) {
+         bd_close(bd->bd);
+     }
++    ffurl_closep(&bd->image);
++    for (int i = 0; i < CHUNK_COUNT; i++)
++        av_freep(&bd->chunks[i].data);
+ 
+     return 0;
+ }
+ 
+-static int bluray_open(URLContext *h, const char *path, int flags)
++static int bluray_open(URLContext *h, const char *path, int flags, AVDictionary **options)
+ {
+     BlurayContext *bd = h->priv_data;
+     int num_title_idx;
+@@ -119,7 +212,21 @@ static int bluray_open(URLContext *h, const char *path, int flags)
+ 
+     av_strstart(path, BLURAY_PROTO_PREFIX, &diskname);
+ 
+-    bd->bd = bd_open(diskname, NULL);
++    if (strstr(diskname, "://")) {
++        /* an image that is not on a local disk: let libbluray read it block by block */
++        int ret = ffurl_open_whitelist(&bd->image, diskname, AVIO_FLAG_READ, &h->interrupt_callback,
++                                       options, h->protocol_whitelist, h->protocol_blacklist, h);
++        if (ret < 0)
++            return ret;
++        bd->image_pos = 0;
++        bd->bd = bd_init();
++        if (bd->bd && !bd_open_stream(bd->bd, bd, image_read_blocks)) {
++            bd_close(bd->bd);
++            bd->bd = NULL;
++        }
++    } else {
++        bd->bd = bd_open(diskname, NULL);
++    }
+     if (!bd->bd) {
+         av_log(h, AV_LOG_ERROR, "bd_open() failed\n");
+         return AVERROR(EIO);
+@@ -227,7 +334,7 @@ static int64_t bluray_seek(URLContext *h, int64_t pos, int whence)
+ const URLProtocol ff_bluray_protocol = {
+     .name            = "bluray",
+     .url_close       = bluray_close,
+-    .url_open        = bluray_open,
++    .url_open2       = bluray_open,
+     .url_read        = bluray_read,
+     .url_seek        = bluray_seek,
+     .priv_data_size  = sizeof(BlurayContext),

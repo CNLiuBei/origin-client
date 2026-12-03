@@ -1,41 +1,6 @@
 import Observation
+import OriginCore
 import SwiftUI
-
-enum PlayerEngine: String, CaseIterable, Identifiable {
-    /// 能用系统播放器就用系统播放器，否则用 FFmpeg 直接播放
-    case auto
-    /// 始终使用系统播放器，不兼容时请服务器转封装为 HLS
-    case systemOnly
-    /// 始终使用 FFmpeg 内核
-    case ffmpeg
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: "自动（系统优先）"
-        case .systemOnly: "仅系统播放器"
-        case .ffmpeg: "始终使用 FFmpeg"
-        }
-    }
-
-    /// 分段控件上的短标题，完整说明见 footnote
-    var shortTitle: String {
-        switch self {
-        case .auto: "自动"
-        case .systemOnly: "仅系统"
-        case .ffmpeg: "FFmpeg"
-        }
-    }
-
-    var footnote: String {
-        switch self {
-        case .auto: "MP4/MOV 等系统支持的格式交给系统播放器；MKV、DTS、ASS 字幕等由 FFmpeg 直接解码。"
-        case .systemOnly: "不兼容的文件交由服务器转封装为 HLS 后再用系统播放器播放，会占用服务器资源。"
-        case .ffmpeg: "所有内容使用 FFmpeg 内核直接播放，提供手势、外挂字幕样式等完整控制。"
-        }
-    }
-}
 
 /// 遇到服务器标记的片头或片尾时怎么处理
 enum SegmentSkip: String, CaseIterable, Identifiable {
@@ -54,11 +19,19 @@ enum SegmentSkip: String, CaseIterable, Identifiable {
     }
 }
 
-enum LanguagePreference: String, CaseIterable, Identifiable {
+nonisolated enum LanguagePreference: String, CaseIterable, Identifiable {
     case auto
     case chinese
     case english
     case japanese
+    case korean
+    case french
+    case german
+    case spanish
+    case portuguese
+    case italian
+    case russian
+    case thai
     case none
 
     var id: String { rawValue }
@@ -69,230 +42,197 @@ enum LanguagePreference: String, CaseIterable, Identifiable {
         case .chinese: "中文"
         case .english: "英语"
         case .japanese: "日语"
+        case .korean: "韩语"
+        case .french: "法语"
+        case .german: "德语"
+        case .spanish: "西班牙语"
+        case .portuguese: "葡萄牙语"
+        case .italian: "意大利语"
+        case .russian: "俄语"
+        case .thai: "泰语"
         case .none: "关闭"
         }
     }
 
-    /// ISO 639 代码（含 2 位与 3 位写法）
-    var codes: [String] {
-        switch self {
-        case .auto: Locale.preferredLanguages.map { String($0.prefix(2)) }
-        case .chinese: ["zh", "chi", "zho", "chs", "cht", "cmn", "yue"]
-        case .english: ["en", "eng"]
-        case .japanese: ["ja", "jpn"]
-        case .none: []
-        }
+    /// 传入的可以是语言代码（zh、chi、zh-Hans），也可以是轨道标题（English (SDH)、简体中文）。
+    /// 代码只看开头那一段，名称按整词比较，避免 en 命中 French、de 命中 Español de España。
+    func matches(_ text: String?) -> Bool {
+        languageMatches(language: core, text: text, systemLanguages: Locale.preferredLanguages)
     }
 
-    func matches(_ code: String?) -> Bool {
-        guard let code = code?.lowercased() else { return false }
-        return codes.contains { code.hasPrefix($0) }
+    /// 识别规则在 Rust 核心里，各平台共用
+    var core: OriginCore.Language {
+        switch self {
+        case .auto: .auto
+        case .chinese: .chinese
+        case .english: .english
+        case .japanese: .japanese
+        case .korean: .korean
+        case .french: .french
+        case .german: .german
+        case .spanish: .spanish
+        case .portuguese: .portuguese
+        case .italian: .italian
+        case .russian: .russian
+        case .thai: .thai
+        case .none: .off
+        }
     }
 }
 
-/// 所有用户偏好，基于 UserDefaults 持久化。改动先落在本机，再交给 CloudSync 上传。
+extension SegmentSkip {
+    var core: OriginCore.SegmentSkip {
+        switch self {
+        case .ask: .ask
+        case .automatic: .automatic
+        case .off: .off
+        }
+    }
+
+    init(_ core: OriginCore.SegmentSkip) {
+        switch core {
+        case .ask: self = .ask
+        case .automatic: self = .automatic
+        case .off: self = .off
+        }
+    }
+}
+
+extension LanguagePreference {
+    init(_ core: OriginCore.Language) {
+        self = Self.allCases.first { $0.core == core } ?? .auto
+    }
+}
+
+/// 所有用户偏好。有哪些项、默认值、什么值合法、怎么保存都在 Rust 核心里；
+/// 这里把它们摆成界面能绑定的属性，改动交给核心保存，再由核心的同步引擎送给别的设备。
 @Observable
 final class AppSettings {
-    static let factory: [String: Any] = [
-        "engine": PlayerEngine.auto.rawValue,
-        "hardwareDecode": true,
-        "defaultRate": 1.0,
-        "skipForward": 15,
-        "skipBackward": 10,
-        "autoPlayNext": true,
-        "autoResume": true,
-        "skipIntro": SegmentSkip.ask.rawValue,
-        "skipCredits": SegmentSkip.ask.rawValue,
-        "audioLanguage": LanguagePreference.auto.rawValue,
-        "subtitleLanguage": LanguagePreference.chinese.rawValue,
-        "subtitleSize": 22.0,
-        "subtitleBottomPadding": 24.0,
-        "subtitleBackground": false,
-        "subtitleColorHex": "#FFFFFF",
-        "tmdbEnabled": true,
-        "longPressRate": 2.0,
-    ]
+    static let defaultRates = OriginCore.defaultRates()
+    static let longPressRates = OriginCore.longPressRates()
 
-    private let defaults = UserDefaults.standard
+    @ObservationIgnored private let core = Core.settings
     @ObservationIgnored weak var cloudSync: CloudSync?
-    @ObservationIgnored private var isApplyingRemote = false
+    /// 正在把核心里的值摆回属性上，这时的属性变化不用再交回核心
+    @ObservationIgnored private var isAdopting = false
 
-    var engine: PlayerEngine { didSet { save("engine", engine.rawValue) } }
-    var hardwareDecode: Bool { didSet { save("hardwareDecode", hardwareDecode) } }
-    var defaultRate: Double { didSet { save("defaultRate", defaultRate) } }
-    var skipForward: Int { didSet { save("skipForward", skipForward) } }
-    var skipBackward: Int { didSet { save("skipBackward", skipBackward) } }
-    var autoPlayNext: Bool { didSet { save("autoPlayNext", autoPlayNext) } }
-    var autoResume: Bool { didSet { save("autoResume", autoResume) } }
-    var skipIntro: SegmentSkip { didSet { save("skipIntro", skipIntro.rawValue) } }
-    var skipCredits: SegmentSkip { didSet { save("skipCredits", skipCredits.rawValue) } }
-    var audioLanguage: LanguagePreference { didSet { save("audioLanguage", audioLanguage.rawValue) } }
-    var subtitleLanguage: LanguagePreference { didSet { save("subtitleLanguage", subtitleLanguage.rawValue) } }
-    var subtitleSize: Double { didSet { save("subtitleSize", subtitleSize) } }
-    var subtitleBottomPadding: Double { didSet { save("subtitleBottomPadding", subtitleBottomPadding) } }
-    var subtitleBackground: Bool { didSet { save("subtitleBackground", subtitleBackground) } }
-    var subtitleColorHex: String { didSet { save("subtitleColorHex", subtitleColorHex) } }
-    var tmdbEnabled: Bool { didSet { save("tmdbEnabled", tmdbEnabled) } }
+    var hardwareDecode: Bool { didSet { commit() } }
+    var defaultRate: Double { didSet { commit() } }
+    var skipForward: Int { didSet { commit() } }
+    var skipBackward: Int { didSet { commit() } }
+    var autoPlayNext: Bool { didSet { commit() } }
+    var autoResume: Bool { didSet { commit() } }
+    var skipIntro: SegmentSkip { didSet { commit() } }
+    var skipCredits: SegmentSkip { didSet { commit() } }
+    var audioLanguage: LanguagePreference { didSet { commit() } }
+    var subtitleLanguage: LanguagePreference { didSet { commit() } }
+    var subtitleSize: Double { didSet { commit() } }
+    var subtitleBottomPadding: Double { didSet { commit() } }
+    var subtitleBackground: Bool { didSet { commit() } }
+    var subtitleColorHex: String { didSet { commit() } }
+    var tmdbEnabled: Bool { didSet { commit() } }
     var customTMDBToken: String {
-        didSet { Keychain.set(customTMDBToken.isEmpty ? nil : customTMDBToken, for: "tmdb-token", synchronizable: cloudSync?.enabled == true) }
+        didSet {
+            guard !isAdopting else { return }
+            Core.sync.setTmdbToken(token: customTMDBToken)
+        }
     }
-    var longPressRate: Double { didSet { save("longPressRate", longPressRate) } }
+    var longPressRate: Double { didSet { commit() } }
+    /// 只管这台设备，不同步：手机想省流量，不该连带改掉别的设备。
+    var cellularDownloads: Bool {
+        didSet {
+            commit()
+            cellularDownloadsChanged?(cellularDownloads)
+        }
+    }
+    @ObservationIgnored var cellularDownloadsChanged: ((Bool) -> Void)?
 
     init() {
-        defaults.register(defaults: Self.factory)
-        engine = PlayerEngine(rawValue: defaults.string(forKey: "engine") ?? "") ?? .auto
-        hardwareDecode = defaults.bool(forKey: "hardwareDecode")
-        defaultRate = defaults.double(forKey: "defaultRate")
-        skipForward = defaults.integer(forKey: "skipForward")
-        skipBackward = defaults.integer(forKey: "skipBackward")
-        autoPlayNext = defaults.bool(forKey: "autoPlayNext")
-        autoResume = defaults.bool(forKey: "autoResume")
-        skipIntro = SegmentSkip(rawValue: defaults.string(forKey: "skipIntro") ?? "") ?? .ask
-        skipCredits = SegmentSkip(rawValue: defaults.string(forKey: "skipCredits") ?? "") ?? .ask
-        audioLanguage = LanguagePreference(rawValue: defaults.string(forKey: "audioLanguage") ?? "") ?? .auto
-        subtitleLanguage = LanguagePreference(rawValue: defaults.string(forKey: "subtitleLanguage") ?? "") ?? .chinese
-        subtitleSize = defaults.double(forKey: "subtitleSize")
-        subtitleBottomPadding = defaults.double(forKey: "subtitleBottomPadding")
-        subtitleBackground = defaults.bool(forKey: "subtitleBackground")
-        subtitleColorHex = defaults.string(forKey: "subtitleColorHex") ?? "#FFFFFF"
-        tmdbEnabled = defaults.bool(forKey: "tmdbEnabled")
-        customTMDBToken = Keychain.string(for: "tmdb-token") ?? ""
-        longPressRate = defaults.double(forKey: "longPressRate")
+        let values = core.values()
+        hardwareDecode = values.hardwareDecode
+        defaultRate = values.defaultRate
+        skipForward = Int(values.skipForward)
+        skipBackward = Int(values.skipBackward)
+        autoPlayNext = values.autoPlayNext
+        autoResume = values.autoResume
+        skipIntro = SegmentSkip(values.skipIntro)
+        skipCredits = SegmentSkip(values.skipCredits)
+        audioLanguage = LanguagePreference(values.audioLanguage)
+        subtitleLanguage = LanguagePreference(values.subtitleLanguage)
+        subtitleSize = values.subtitleSize
+        subtitleBottomPadding = values.subtitleBottomPadding
+        subtitleBackground = values.subtitleBackground
+        subtitleColorHex = values.subtitleColorHex
+        tmdbEnabled = values.tmdbEnabled
+        customTMDBToken = Core.sync.tmdbToken()
+        longPressRate = values.longPressRate
+        cellularDownloads = values.cellularDownloads
     }
 
-    func syncSnapshot() -> [String: Any] {
-        [
-            "engine": engine.rawValue,
-            "hardwareDecode": hardwareDecode,
-            "defaultRate": defaultRate,
-            "skipForward": skipForward,
-            "skipBackward": skipBackward,
-            "autoPlayNext": autoPlayNext,
-            "autoResume": autoResume,
-            "skipIntro": skipIntro.rawValue,
-            "skipCredits": skipCredits.rawValue,
-            "audioLanguage": audioLanguage.rawValue,
-            "subtitleLanguage": subtitleLanguage.rawValue,
-            "subtitleSize": subtitleSize,
-            "subtitleBottomPadding": subtitleBottomPadding,
-            "subtitleBackground": subtitleBackground,
-            "subtitleColorHex": subtitleColorHex,
-            "tmdbEnabled": tmdbEnabled,
-            "longPressRate": longPressRate,
-        ]
+    private var values: SettingsValues {
+        SettingsValues(
+            hardwareDecode: hardwareDecode, defaultRate: defaultRate,
+            skipForward: Int64(skipForward), skipBackward: Int64(skipBackward),
+            autoPlayNext: autoPlayNext, autoResume: autoResume,
+            skipIntro: skipIntro.core, skipCredits: skipCredits.core,
+            audioLanguage: audioLanguage.core, subtitleLanguage: subtitleLanguage.core,
+            subtitleSize: subtitleSize, subtitleBottomPadding: subtitleBottomPadding,
+            subtitleBackground: subtitleBackground, subtitleColorHex: subtitleColorHex,
+            tmdbEnabled: tmdbEnabled, longPressRate: longPressRate, cellularDownloads: cellularDownloads
+        )
     }
 
-    func localStamp(for key: String) -> Date? {
-        Self.date(defaults.object(forKey: Self.stampKey(key)))
+    /// 界面改了某个属性：交给核心保存。核心不接受的值、连带调整的项会摆回属性上
+    private func commit() {
+        guard !isAdopting else { return }
+        finish(core.update(values: values, now: Date().timeIntervalSince1970))
     }
 
-    func adoptStamp(_ key: String, _ date: Date) {
-        defaults.set(date.timeIntervalSince1970, forKey: Self.stampKey(key))
+    private func finish(_ change: SettingsChange) {
+        adopt(change.values)
+        cloudSync?.settingsChanged(change.changed)
     }
 
-    /// 用另一台设备上更新的值覆盖本机。不会再次上传。
-    func applyRemoteSetting(_ key: String, value: Any, updatedAt: Date) {
-        isApplyingRemote = true
-        defer { isApplyingRemote = false }
-        let applied: Bool
-        switch key {
-        case "engine":
-            applied = apply(value as? String, into: \.engine, as: PlayerEngine.self)
-        case "hardwareDecode":
-            applied = apply(Self.bool(value), into: \.hardwareDecode)
-        case "defaultRate":
-            applied = apply(Self.double(value), into: \.defaultRate)
-        case "skipForward":
-            applied = apply(Self.int(value), into: \.skipForward)
-        case "skipBackward":
-            applied = apply(Self.int(value), into: \.skipBackward)
-        case "autoPlayNext":
-            applied = apply(Self.bool(value), into: \.autoPlayNext)
-        case "autoResume":
-            applied = apply(Self.bool(value), into: \.autoResume)
-        case "skipIntro":
-            applied = apply(value as? String, into: \.skipIntro, as: SegmentSkip.self)
-        case "skipCredits":
-            applied = apply(value as? String, into: \.skipCredits, as: SegmentSkip.self)
-        case "audioLanguage":
-            guard let raw = value as? String, let parsed = LanguagePreference(rawValue: raw), parsed != .none else { return }
-            audioLanguage = parsed
-            applied = true
-        case "subtitleLanguage":
-            applied = apply(value as? String, into: \.subtitleLanguage, as: LanguagePreference.self)
-        case "subtitleSize":
-            applied = apply(Self.double(value), into: \.subtitleSize)
-        case "subtitleBottomPadding":
-            applied = apply(Self.double(value), into: \.subtitleBottomPadding)
-        case "subtitleBackground":
-            applied = apply(Self.bool(value), into: \.subtitleBackground)
-        case "subtitleColorHex":
-            guard let raw = value as? String else { return }
-            subtitleColorHex = raw
-            applied = true
-        case "tmdbEnabled":
-            applied = apply(Self.bool(value), into: \.tmdbEnabled)
-        case "longPressRate":
-            applied = apply(Self.double(value), into: \.longPressRate)
-        default:
-            return
+    private func adopt(_ values: SettingsValues) {
+        isAdopting = true
+        defer { isAdopting = false }
+        func set<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppSettings, Value>, _ value: Value) {
+            if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
         }
-        if applied {
-            defaults.set(updatedAt.timeIntervalSince1970, forKey: Self.stampKey(key))
-        }
+        set(\.hardwareDecode, values.hardwareDecode)
+        set(\.defaultRate, values.defaultRate)
+        set(\.skipForward, Int(values.skipForward))
+        set(\.skipBackward, Int(values.skipBackward))
+        set(\.autoPlayNext, values.autoPlayNext)
+        set(\.autoResume, values.autoResume)
+        set(\.skipIntro, SegmentSkip(values.skipIntro))
+        set(\.skipCredits, SegmentSkip(values.skipCredits))
+        set(\.audioLanguage, LanguagePreference(values.audioLanguage))
+        set(\.subtitleLanguage, LanguagePreference(values.subtitleLanguage))
+        set(\.subtitleSize, values.subtitleSize)
+        set(\.subtitleBottomPadding, values.subtitleBottomPadding)
+        set(\.subtitleBackground, values.subtitleBackground)
+        set(\.subtitleColorHex, values.subtitleColorHex)
+        set(\.tmdbEnabled, values.tmdbEnabled)
+        set(\.longPressRate, values.longPressRate)
+        set(\.cellularDownloads, values.cellularDownloads)
+        set(\.customTMDBToken, Core.sync.tmdbToken())
     }
 
-    func applyRemoteTMDBToken(_ token: String) {
-        guard token != customTMDBToken else { return }
-        isApplyingRemote = true
-        customTMDBToken = token
-        isApplyingRemote = false
+    /// 长按时实际用的倍速。播放中把倍速调到不低于长按倍速时，改用更快的一档。
+    func longPressRate(over current: Double) -> Double {
+        effectiveLongPressRate(setting: longPressRate, current: current)
     }
 
-    private func save(_ key: String, _ value: Any) {
-        defaults.set(value, forKey: key)
-        guard !isApplyingRemote else { return }
-        let now = Date()
-        defaults.set(now.timeIntervalSince1970, forKey: Self.stampKey(key))
-        cloudSync?.pushSetting(key: key, value: value, updatedAt: now)
+    /// 同步把别的设备的改动合并进来之后，把核心里的值摆回属性上
+    func adoptFromCore() {
+        adopt(core.values())
     }
 
-    private func apply<Value: Equatable>(_ value: Value?, into keyPath: ReferenceWritableKeyPath<AppSettings, Value>) -> Bool {
-        guard let value else { return false }
-        self[keyPath: keyPath] = value
-        return true
-    }
-
-    private func apply<Value: RawRepresentable>(_ raw: String?, into keyPath: ReferenceWritableKeyPath<AppSettings, Value>, as type: Value.Type) -> Bool where Value.RawValue == String {
-        guard let raw, let value = type.init(rawValue: raw) else { return false }
-        self[keyPath: keyPath] = value
-        return true
-    }
-
-    private static func stampKey(_ key: String) -> String { "sync.stamp.\(key)" }
-
-    private static func bool(_ value: Any) -> Bool? {
-        if let value = value as? Bool { return value }
-        if let value = value as? NSNumber { return value.boolValue }
-        return nil
-    }
-
-    private static func int(_ value: Any) -> Int? {
-        if let value = value as? Int { return value }
-        if let value = value as? NSNumber { return value.intValue }
-        return nil
-    }
-
-    private static func double(_ value: Any) -> Double? {
-        if let value = value as? Double { return value }
-        if let value = value as? NSNumber { return value.doubleValue }
-        return nil
-    }
-
-    static func date(_ value: Any?) -> Date? {
-        if let value = value as? Double { return Date(timeIntervalSince1970: value) }
-        if let value = value as? NSNumber { return Date(timeIntervalSince1970: value.doubleValue) }
-        return nil
+    /// 播放、语言、字幕样式和元数据开关回到默认值，并像手动改动一样同步到其他设备。
+    /// TMDB 访问令牌、服务器和下载不属于这里。
+    func resetToDefaults() {
+        finish(core.reset(now: Date().timeIntervalSince1970))
     }
 
     var subtitleColor: Color {
